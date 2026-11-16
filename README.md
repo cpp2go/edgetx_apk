@@ -178,16 +178,31 @@ Those classes are not public API, and on a remote whose firmware keeps them on t
 boot class path an app targeting SDK 33 sees **every one of their members filtered
 out** of reflection: `ProtocolManager` comes back with no members at all, and
 `Pack` with nothing but its `Parcelable` overrides. DJI's own apps are not
-affected - the reference implementation targets SDK 28 - and the exemption they
-use (`VMRuntime.setHiddenApiExemptions`) cannot even be reached at 33, so the
-classes are read from a **copy of the dex they live in**: the dex containing them
-is taken out of `/system/framework/framework.jar` into the app's cache and loaded
-through a `DexClassLoader` whose parent refuses this one package, and classes
-loaded that way belong to the app's domain, where nothing is filtered. The
-firmware's own copy stays the fallback. When the subscription fails, what the
-library actually looks like is written to `EdgeTX/protocol-api.txt` - SDK level,
-target SDK, the exemption's result, the class list of the copy, and every member
-of the classes involved.
+affected - the reference implementation targets SDK 28 - so the same exemption it
+uses is tried first, and the way it reaches it matters: a direct
+`VMRuntime.class.getDeclaredMethod("setHiddenApiExemptions", …)` is itself the
+kind of lookup the restriction covers and is refused, so the `Method` is built
+with `Class.getDeclaredMethod("getDeclaredMethod", …)` reached the same way
+(`Class.forName`) and then invoked through it - exactly the shape in the reference
+reader's `onCreate`, with the same `Lcom/dji/protocol/` string. When that works,
+DJI's classes are used straight from the boot class path and no copy is needed.
+
+For a firmware that refuses the exemption, the classes are read from a **copy of
+the dex they live in**, loaded through a `DexClassLoader` whose parent refuses
+this one package: classes loaded that way belong to the app's domain, where
+nothing is filtered. The dex is searched for in every jar of the framework
+directories - the framework's own first, then anything named `dji`/`protocol` -
+and, when no jar carries it at all (Android 8-11 keep a boot jar's dex in the
+`vdex` beside its odex), out of that vdex: its header gives the size of the dex
+section and each dex in it carries its own length, so the slice is written to the
+app's cache and loaded as an ordinary dex. Whichever route is used is logged
+(`DJI's classes are used straight from the boot class path`, `the protocol dex
+comes from …`, `took a dex out of …`), together with how many members the manager
+class exposes - zero there is the difference between a filtered class and a
+firmware without the library at all. When the subscription fails anyway, what the
+library looks like is written to `EdgeTX/protocol-api.txt` - SDK level, target
+SDK, the exemption's result, the class list of the copy, and every member of the
+classes involved.
 
 The packet's full deflection is 1024 either way, and the native side takes the SDK's
 660 (see `kDjiStickRange`), so the axes are scaled on the way in - unscaled they
