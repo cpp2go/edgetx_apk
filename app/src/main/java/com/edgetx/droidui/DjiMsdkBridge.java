@@ -2597,6 +2597,22 @@ public final class DjiMsdkBridge {
      */
     private static final long PROTO_ARM_LATCH_MS = 2000;
 
+    /**
+     * How far apart two processes' copies of one ARM press may be.
+     *
+     * <p>Two DJI process names are bound on the remotes read from the packet alone (see
+     * RcProtocolInputs), and both of them report the same button field: the same press is then
+     * seen twice, and two toggles of SA for one press look exactly like a button that does
+     * nothing. One press is at least 100 ms long and its copies are two packets apart, so
+     * anything inside this window that comes from the <em>other</em> process is that same press.
+     */
+    private static final long ARM_CROSS_PROCESS_MS = 500;
+
+    /** When the last ARM press was counted, and which process reported it. */
+    private static long sArmPressAt;
+    private static String sArmPressProcess;
+    private static boolean sArmCopyLogged;
+
     private static final int PROTO_PAUSE = 1 << 4;
     private static final int PROTO_GOHOME = 1 << 5;
     private static final int PROTO_PHOTO = 1 << 6;
@@ -2627,6 +2643,59 @@ public final class DjiMsdkBridge {
     private static int sProtocolBits;
     private static boolean sProtocolSeen;
 
+    /**
+     * How many times the button field has changed.
+     *
+     * <p>A stream whose field carries nothing sends the value it opens with and never another
+     * one, so this is what tells a live field from an empty one - and it is what
+     * {@link RcProtocolInputs} uses to decide whether the other process's field is worth binding
+     * on a remote with no SDK to ask (see RcModel.packetOnly).
+     */
+    private static volatile int sProtocolFieldMoves;
+
+    /** That count, for {@link RcProtocolInputs}. */
+    static int protocolFieldMoves() {
+        return sProtocolFieldMoves;
+    }
+
+    /** Whether bit 10 of the field has ever been seen set - the takeoff / ARM button. */
+    private static volatile boolean sArmBitSeen;
+
+    /** That, for {@link RcProtocolInputs}: a field that never sets bit 10 has no ARM press. */
+    static boolean armBitSeen() {
+        return sArmBitSeen;
+    }
+
+    /** How many field changes have been written to the log - see {@link #logProtocolField}. */
+    private static int sFieldLogCount;
+
+    /**
+     * Every change of the button field, for the remotes that have nothing else to read it from.
+     *
+     * <p>On those (RcModel.packetOnly) this log line is the only way to answer "SA does nothing":
+     * it prints the whole field, the bits that came and went, and the three-position code, so one
+     * press of the button says whether the remote put it in a bit this app maps, in one it does
+     * not, or in no bit at all. Bounded to the first forty changes, which is many presses and
+     * still no flood: every later change is silent.
+     */
+    private static void logProtocolField(int bits, int pressed, int released) {
+        if (!REMOTE.packetOnly) {
+            return;
+        }
+        synchronized (DjiMsdkBridge.class) {
+            if (sFieldLogCount > 40) {
+                return;
+            }
+            if (++sFieldLogCount > 40) {
+                Log.i(TAG, "dji: the protocol field has changed 40 times - not logging it any more");
+                return;
+            }
+        }
+        Log.i(TAG, "dji: protocol field 0x" + Integer.toHexString(bits)
+                + " +0x" + Integer.toHexString(pressed) + " -0x" + Integer.toHexString(released)
+                + " (switch code " + ((bits >>> PROTO_SWITCH_SHIFT) & PROTO_SWITCH_MASK) + ')');
+    }
+
     /** When the go-home bit came on, so its release can be timed - see dispatchProtocolBits. */
     private static long sGoHomeAt;
 
@@ -2650,6 +2719,9 @@ public final class DjiMsdkBridge {
 
         final long now = SystemClock.uptimeMillis();
         final boolean set = (bits & PROTO_ARM) != 0;
+        if (set) {
+            sArmBitSeen = true;
+        }
         boolean countPress = false;
         boolean activeLowRelease = false;
         long interval = 0;
@@ -2696,11 +2768,39 @@ public final class DjiMsdkBridge {
             Log.i(TAG, "dji: ARM bit in " + process + " returned after " + interval
                     + " ms - release, not another press");
         } else if (countPress) {
+            if (crossProcessCopy(process)) {
+                return;
+            }
             if (!set) {
                 Log.i(TAG, "dji: ARM bit in " + process + " went out after " + interval
                         + " ms - latched level press");
             }
             takeoffPressed(source, "protocol stream (" + process + ')');
+        }
+    }
+
+    /**
+     * Whether this press is the other process's copy of one that has just been counted.
+     *
+     * <p>Both process names send the same field (see ARM_CROSS_PROCESS_MS), and one press counted
+     * twice would toggle SA twice - which is a button that looks dead. The caller records the
+     * press when this returns false.
+     */
+    private static boolean crossProcessCopy(String process) {
+        final long now = SystemClock.uptimeMillis();
+        synchronized (DjiMsdkBridge.class) {
+            if (sArmPressAt != 0 && now - sArmPressAt < ARM_CROSS_PROCESS_MS
+                    && process != null && !process.equals(sArmPressProcess)) {
+                if (!sArmCopyLogged) {
+                    sArmCopyLogged = true;
+                    Log.i(TAG, "dji: both DJI processes reported the same ARM press - counted"
+                            + " once (the second was in " + process + ')');
+                }
+                return true;
+            }
+            sArmPressAt = now;
+            sArmPressProcess = process;
+            return false;
         }
     }
 
@@ -2712,6 +2812,9 @@ public final class DjiMsdkBridge {
      * rather than a press, so it is applied on the first packet as well.
      */
     static void onProtocolBits(int bits) {
+        if ((bits & PROTO_ARM) != 0) {
+            sArmBitSeen = true;
+        }
         if (!sProtocolSeen) {
             // The first packet is the state the remote is in, not a press.
             sProtocolSeen = true;
@@ -2731,6 +2834,8 @@ public final class DjiMsdkBridge {
             noteProtocolFiveWay(bits);
             return;
         }
+        sProtocolFieldMoves++;
+        logProtocolField(bits, pressed, released);
         try {
             noteProtocolFlightMode(bits);
             noteProtocolFiveWay(bits);
@@ -2777,6 +2882,11 @@ public final class DjiMsdkBridge {
      * {@link #noteProtocolFlightMode} - the middle is only trusted after that.
      */
     private static volatile boolean sPacketCodeEndSeen;
+
+    /** Whether the three-position code has ever shown an end - for {@link RcProtocolInputs}. */
+    static boolean switchCodeAnswered() {
+        return sPacketCodeEndSeen;
+    }
 
     /**
      * Whether *any* reader has reported one of the switch's ends since the app started.

@@ -193,8 +193,9 @@ final class RcProtocolInputs {
      * accepted as a placeholder, another process's field is used as soon as it moves, and the
      * named process takes the field over for good the moment it shows a movement of its own.
      *
-     * <p>With one process bound (RcModel.packetOnly) there is nothing to arbitrate: its field is
-     * the field, exactly as in the reference reader.
+     * <p>Both processes are bound on a remote read from the packet alone (RcModel.packetOnly),
+     * so this arbitration is what decides which of their fields is the real one: the one that
+     * moves. That is the same rule the SDK remotes use.
      */
     private static boolean fromButtonSource(String process, boolean initial) {
         if (process == null) {
@@ -265,34 +266,44 @@ final class RcProtocolInputs {
         sPreferred = processOf(service);
         sContext = app;
         // The process name the remote's own DJI app implies - the same choice the reference
-        // reader makes. The others are not bound: each is a process of its own, and a name
-        // whose app is absent never answers.
+        // reader makes.
         start(app, service);
         if (RcModel.CURRENT.packetOnly) {
-            // The reference reader for these remotes binds exactly this one process and nothing
-            // else - the same service DJI's own app would be, chosen by the same rule - so a
-            // stock system and one with a sideloaded DJI Fly are read the same way. Its packets
-            // carry every control (see RcModel.packetOnly), so there is no second process to
-            // listen to and no need to guess another name.
-            Log.i(TAG, "rc protocol: the reference reader uses " + processOf(service)
-                    + " here - that is the only process bound");
-        } else {
-            // A guess that turns out wrong on this firmware costs nothing but a wait: if not a
-            // single packet has arrived, the rest of the names are tried as well.
-            MAIN.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (sSeen) {
-                        return;
-                    }
-                    for (Class<?> candidate : SERVICES) {
-                        if (candidate != service) {
-                            start(app, candidate);
-                        }
+            // The packet is the only reader on these remotes (see RcModel.packetOnly), and the
+            // process that carries the axes is not always the one that carries the button field:
+            // measured on an RC Plus, the process the rule picks delivers the six axes with an
+            // empty field while the other DJI name of the same remote carries the buttons and the
+            // switch code. So both are bound - the chosen one and its counterpart - and
+            // fromButtonSource keeps whichever field actually moves. Without this, SA (the ARM
+            // bit) and SB (the three-position code) have nothing to come from at all.
+            final Class<?> counterpart = counterpartFor(sPreferred);
+            if (counterpart != null) {
+                start(app, counterpart);
+                sCounterpartTried = true;
+                Log.i(TAG, "rc protocol: " + RcModel.CURRENT.label
+                        + " reads the packet in " + processOf(service) + " and "
+                        + processOf(counterpart) + " (axes and the button field can answer in"
+                        + " different processes)");
+            } else {
+                Log.i(TAG, "rc protocol: " + RcModel.CURRENT.label + " reads the packet in "
+                        + processOf(service));
+            }
+        }
+        // A guess that turns out wrong on this firmware costs nothing but a wait: if not a
+        // single packet has arrived, the rest of the names are tried as well.
+        MAIN.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (sSeen) {
+                    return;
+                }
+                for (Class<?> candidate : SERVICES) {
+                    if (candidate != service) {
+                        start(app, candidate);
                     }
                 }
-            }, FALLBACK_MS);
-        }
+            }
+        }, FALLBACK_MS);
         MAIN.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -409,11 +420,18 @@ final class RcProtocolInputs {
      * its own (see {@link #fromButtonSource}).
      */
     private static void bindCounterpart(int sdkSwitchMoves) {
-        if (RcModel.CURRENT.packetOnly || sCounterpartTried || sPreferredFieldAlive || !sSeen) {
-            // packetOnly: the reference reader binds one process only, see start().
+        if (sCounterpartTried || sPreferredFieldAlive || !sSeen) {
             return;
         }
-        if (sdkSwitchMoves < 2) {
+        if (RcModel.CURRENT.packetOnly) {
+            // No SDK to ask, and the packet is the only reader: a field that has never moved
+            // while packets keep arriving is that process's field being empty, so the other
+            // name is bound and its field used (see start(), which binds both from the outset
+            // when there is no SDK - this is the same decision made late).
+            if (DjiMsdkBridge.protocolFieldMoves() > 0) {
+                return;
+            }
+        } else if (sdkSwitchMoves < 2) {
             // The switch has not been moved since the app started (the opening value is one
             // move), so there is nothing to tell a dead field from a resting one.
             return;
@@ -663,9 +681,77 @@ final class RcProtocolInputs {
     /** Half of the SDK's range, which is what the native side takes. */
     private static final int SDK_STICK_RANGE = 660;
 
+    /** Whether {@link #diagnosePacketOnly} has had its say, so it is said once. */
+    private static boolean sDiagnosed;
+
+    /** How many watchdogs have run, so the diagnosis waits for the stream to have settled. */
+    private static int sWatchdogTicks;
+
+    /** Whether the remaining process names were bound because no field ever arrived. */
+    private static boolean sAllProcessesBound;
+
+    /**
+     * Why SA or SB does nothing, said once from what the stream itself shows.
+     *
+     * <p>On a remote read from the packet alone (RcModel.packetOnly) these two are the controls
+     * whose reader is not obvious from a log: SA is one bit of the field and SB is the
+     * three-position code beside it, so either can be missing while every other control works.
+     * This separates the cases rather than leaving them to be guessed at:
+     *
+     * <ul>
+     *   <li>the field has never changed at all - that process sends no button field, so the
+     *       remaining process names are bound as well;</li>
+     *   <li>the field is alive but bit 10 (takeoff / ARM) has never been seen set;</li>
+     *   <li>the field is alive but the three-position code has never shown an end.</li>
+     * </ul>
+     *
+     * <p>It waits three watchdog periods before saying anything: a field is a level and a lever
+     * that has not been touched changes nothing, so an early verdict would be about the user
+     * rather than about the remote.
+     */
+    private static void diagnosePacketOnly() {
+        if (++sWatchdogTicks < 3) {
+            return;
+        }
+        if (sDiagnosed || !RcModel.CURRENT.packetOnly || !sSeen) {
+            return;
+        }
+        sDiagnosed = true;
+        final int moves = DjiMsdkBridge.protocolFieldMoves();
+        if (moves == 0) {
+            Log.w(TAG, "rc protocol: the button field has not changed once - the process bound"
+                    + " here sends no field (or nothing was touched); binding the remaining"
+                    + " names for it as well");
+            bindAll();
+            return;
+        }
+        Log.i(TAG, "rc protocol: the button field is alive (" + moves + " change(s))");
+        if (!DjiMsdkBridge.armBitSeen()) {
+            Log.w(TAG, "rc protocol: bit 10 (takeoff / ARM -> SA) has not been seen set - press"
+                    + " the takeoff button and read the 'protocol field' line above: it names"
+                    + " the bit that press used");
+        }
+        if (!DjiMsdkBridge.switchCodeAnswered()) {
+            Log.w(TAG, "rc protocol: the three-position code (bits 16..17 -> SB) has not shown an"
+                    + " end - move the lever and read the 'protocol field' line above");
+        }
+    }
+
+    /** Bind every process name not bound yet - the last resort for a field that never arrives. */
+    private static void bindAll() {
+        if (sAllProcessesBound || sContext == null) {
+            return;
+        }
+        sAllProcessesBound = true;
+        for (Class<?> candidate : SERVICES) {
+            start(sContext, candidate);
+        }
+    }
+
     /** One status line when the stream stops or comes back, so a log says which reader has it. */
     private static void watchdog() {
         bindCounterpart(DjiMsdkBridge.sdkSwitchMoves());
+        diagnosePacketOnly();
         final boolean delivering = ownsSticks();
         if (delivering != sDelivering && sSeen) {
             sDelivering = delivering;

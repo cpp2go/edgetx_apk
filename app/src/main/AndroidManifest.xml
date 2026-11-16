@@ -175,10 +175,10 @@
              The process names are the point of these entries: DJI's protocol library only hands
              out packets to a process named after one of DJI's own apps, and which one depends on
              the DJI app the remote ships with. All four are declared; RcProtocolInputs binds the
-             one the reference reader picks for this remote - and only that one where the packet
-             is the sole reader, exactly as the reference app does - falling back to the others
-             only on the SDK remotes, and only if the chosen one stays silent. Nothing else runs
-             in those processes - EdgeTxApplication starts no runtime there. -->
+             one the reference reader picks for this remote, plus its family counterpart where
+             the packet is the only reader (the axes and the button field can answer in different
+             processes, see RcModel.packetOnly), and falls back to the rest if neither speaks.
+             Nothing else runs in those processes - EdgeTxApplication starts no runtime there. -->
         <service
             android:name=".RcProtocolService"
             android:exported="false"

@@ -276,8 +276,11 @@ dji: ARM bit in dji.go.v5 returned after 180 ms - release, not another press
 ```
 
 The ARM edge is tracked independently for each process, including its initial
-baseline and active-low timing. Every reader can report the press, while
-`RcButtons` merges copies of the same physical press so the switch moves once:
+baseline and active-low timing — and a press that both processes report is
+counted once (a 500 ms window marks the other process's copy), because two
+toggles of `SA` for one press look exactly like a button that does nothing. Every
+reader can report the press, while `RcButtons` merges copies of the same physical
+press so the switch moves once:
 
 ```
 dji: takeoff pressed (seen by the protocol stream (dji.go.v5))
@@ -315,25 +318,40 @@ DJI Fly and the agriculture app side by side and a sideloaded copy must not weig
 the same as the firmware's own.
 
 On a remote read from the packet alone (`RcModel.packetOnly`: the RC Plus and
-anything this port has not been measured on) that rule is the whole of the choice:
-exactly that one service is bound and nothing else — the same single listener DJI's
-own app would be, so an untouched system and one with DJI Fly flashed in are read
-the same way, and its first packet is the state the remote is in. Every axis, every
-button bit, the 5-way directions and the flight-mode code come from that one stream:
+anything this port has not been measured on) the same rule picks the process, and
+its **counterpart** of the same family is bound beside it — DJI Fly's process and
+the agriculture one. That is a measurement, not a guess: on an RC Plus the process
+the rule picks can deliver all six axes with an **empty button field**, while the
+other name carries the buttons and the three-position code. `RcProtocolInputs`
+keeps the field that actually moves, so SA (the ARM bit) and SB (the switch code)
+work whichever of the two carries them, on an untouched system and on one with
+DJI Fly flashed in. A name that has still produced nothing, or a field that has
+never changed, makes the other two names get bound as well — one 10 s watchdog
+later — and the log says which of those happened:
 
 ```
-rc protocol: preinstalled dji.go.v5=true, agras=true, agrasx=false, industry=false; listening in com.dji.agras
-rc protocol: the reference reader uses com.dji.agras here - that is the only process bound
+rc protocol: RC Plus reads the packet in dji.go.v5 and com.dji.agras (axes and the button field can answer in different processes)
+rc protocol: the button field is alive (7 change(s))
+rc protocol: bit 10 (takeoff / ARM -> SA) has never been set - the takeoff button is not in that bit on this firmware, and the field log above names the bit it does use
+rc protocol: the three-position code (bits 16..17 -> SB) has never shown an end - SB has no reader in this stream
 ```
 
-The remotes that also have the SDK treat the chosen name as a guess: if it has not
-produced a packet after 6 s, the other three are bound as well; the button field
-keeps its own winner, and the chosen process takes it over as soon as it speaks, so
-a fallback that answered first cannot keep the other protocol buttons away from it.
-The ARM bit is tracked per process there and is not blocked by that field winner.
-The general field itself is judged by whether it *moves*: every process sends the
-value its stream opens with, and a process whose field carries nothing sends that
-value and never another. None of that applies where only the one process is bound.
+Every change of that field is also printed (the first forty of a session), which is
+what answers "SA does nothing" from one press: the whole field, the bits that came
+and went, and the code:
+
+```
+dji: protocol field 0x4410 +0x400 -0x0 (switch code 1)
+```
+
+The remotes that also have the SDK treat the chosen name as a guess in a second
+way: if it has not produced a packet after 6 s, the other three are bound as well;
+the button field keeps its own winner, and the chosen process takes it over as soon
+as it speaks, so a fallback that answered first cannot keep the other protocol
+buttons away from it. The ARM bit is tracked per process there and is not blocked
+by that field winner. The field itself is judged by whether it *moves*: every
+process sends the value its stream opens with, and a process whose field carries
+nothing sends that value and never another.
 
 The first time each bit of the field is seen set it is named once in the log, so a
 "this button does nothing" report can say which bit the button actually uses even
