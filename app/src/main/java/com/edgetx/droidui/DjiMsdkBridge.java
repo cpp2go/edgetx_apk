@@ -1047,6 +1047,37 @@ public final class DjiMsdkBridge {
     }
 
     /**
+     * How close two reports of the go-home button may be and still be one physical press.
+     *
+     * <p>On a remote that registers with the SDK, this button is read twice: the SDK's
+     * {@code KeyGoHomeButtonDown} and DJI's protocol stream both carry it, a few milliseconds
+     * apart. The trim gesture counts the presses, so a copy that got through turned two clicks
+     * into four - and four or more is the one count the trim mode ignores - which is what made
+     * the double/triple click work only when one of the two readers happened to be silent.
+     * {@link RcButtons} merges the other buttons over the same 120 ms for the same reason.
+     */
+    private static final long GO_HOME_MERGE_MS = 120;
+
+    /** When the last go-home press was counted, 0 while none has been. */
+    private static long sGoHomePressAt;
+
+    /**
+     * One press of the go-home / H button, however many readers saw it.
+     *
+     * @return true when this is the press that counts, false for another reader's copy of it.
+     */
+    private static boolean goHomePress() {
+        final long now = SystemClock.uptimeMillis();
+        synchronized (DjiMsdkBridge.class) {
+            if (sGoHomePressAt != 0 && now - sGoHomePressAt < GO_HOME_MERGE_MS) {
+                return false;
+            }
+            sGoHomePressAt = now;
+            return true;
+        }
+    }
+
+    /**
      * The go-home button, which is two different things depending on the remote.
      *
      * <p>On the RC Plus 2 it is the H button, which is not a switch of its own: pressing it one,
@@ -1063,6 +1094,9 @@ public final class DjiMsdkBridge {
      * return button really is in the joystick's raw reports (see RcRawJoystick), so holding it
      * gives EdgeTX a genuine long press rather than the 8 ms tap the RC Plus 2's input stack
      * flattens it to.
+     *
+     * <p>Where it is the trim modifier, the SDK and DJI's protocol stream both report its
+     * presses; {@link #goHomePress()} is what keeps one physical click from being counted twice.
      */
     private static void listenGoHome() {
         try {
@@ -1093,7 +1127,9 @@ public final class DjiMsdkBridge {
                                     buttonEdge(SW_SA, "landing", RcButtons.SOURCE_SDK, true);
                                     return;
                                 }
-                                nativeOnDjiGoHome();
+                                if (goHomePress()) {
+                                    nativeOnDjiGoHome();
+                                }
                                 return;
                             }
 
@@ -3117,8 +3153,9 @@ public final class DjiMsdkBridge {
             if (REMOTE.goHomeLands) {
                 // The landing switch, driven the way the remote's own log drives it.
                 protocolPress(SW_SA, "landing");
-            } else {
-                // The H key: the press is counted exactly as the SDK's own callback counts it.
+            } else if (goHomePress()) {
+                // The H key: counted exactly as the SDK's own callback counts it, and merged
+                // with that callback's copy of the same press (see goHomePress).
                 Log.i(TAG, "dji: go-home from DJI's protocol stream");
                 sGoHomeAt = SystemClock.uptimeMillis();
                 nativeOnDjiGoHome();
