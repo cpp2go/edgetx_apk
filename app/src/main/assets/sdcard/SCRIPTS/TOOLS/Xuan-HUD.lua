@@ -1416,7 +1416,6 @@ local function run ( event, touchState )
 	end
 ------画状态栏-----------------------------------------------------------------------------------------------------------------------
 	lcd.drawFilledRectangle( 0,0, 480, 40, BAR_COLOR)	
-	lcd.drawText(hx-(#modelInfo.name)*10, 4, modelInfo.name,MIDSIZE+BOLD + FONT_COLOR) -- display model's name
 	if getValue('TQly') > 10 then
 		if RC_linked == 0 then
 			RC_linked = 1
@@ -1439,7 +1438,9 @@ local function run ( event, touchState )
 	lcd.drawText(320, 20,"BAT: " .. getValue('tx-voltage').. "V", SMLSIZE + FONT_COLOR )
 	local date = getDateTime()
 	lcd.drawText(400, 3,tostring(date.mon) .. "-" .. tostring(date.day) , SMLSIZE + FONT_COLOR )
-	lcd.drawText(400, 20,tostring(date.hour) .. ":" .. tostring(date.min) , SMLSIZE + FONT_COLOR )	
+	lcd.drawText(400, 20,tostring(date.hour) .. ":" .. tostring(date.min) , SMLSIZE + FONT_COLOR )
+	-- 模型名：顶栏右上角（设置分隔线左侧）
+	lcd.drawText(lx - 42, 3, modelInfo.name, SMLSIZE + BOLD + RIGHT + FONT_COLOR)
 	----画退出脚本按键
 	lcd.drawLine(12,20,24,10,SOLID,FONT_COLOR)
 	lcd.drawLine(13,20,25,10,SOLID,FONT_COLOR)
