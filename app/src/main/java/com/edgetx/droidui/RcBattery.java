@@ -18,6 +18,9 @@ import android.util.Log;
  *
  * <p>ACTION_BATTERY_CHANGED is sticky, so registering also hands back the current values
  * immediately, and it is broadcast on every change afterwards.
+ *
+ * <p>Charging is derived with {@link #isPackCharging(int, int)} so a module on the host USB
+ * port does not light the charger icon (see {@link RcModuleSerial}).
  */
 final class RcBattery {
     private static final String TAG = "EdgeTXUI";
@@ -79,9 +82,7 @@ final class RcBattery {
             final int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
             final int temperature = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
             final int percent = scale > 0 ? (level * 100) / scale : level;
-            final boolean charging =
-                    status == BatteryManager.BATTERY_STATUS_CHARGING
-                            || status == BatteryManager.BATTERY_STATUS_FULL;
+            final boolean charging = isPackCharging(status, plugged);
 
             // Only the transitions, so a chatty broadcast does not flood the log.
             if (mV != sLastMv || percent != sLastPercent || charging != sLastCharging) {
@@ -98,5 +99,27 @@ final class RcBattery {
         } catch (Throwable t) {
             Log.w(TAG, "battery: dispatch failed", t);
         }
+    }
+
+    /**
+     * Whether the RC pack is on charge, not merely whether a USB port has a device.
+     *
+     * <p>An RF module on the host USB port often sets {@code plugged=USB} even though the
+     * battery is discharging; {@code FULL} without a charger also appears on some remotes.
+     * For USB we only trust {@code CHARGING}; AC and wireless may still show {@code FULL}
+     * at the end of a charge cycle.
+     */
+    private static boolean isPackCharging(int status, int plugged) {
+        if (plugged == 0) {
+            return false;
+        }
+        if (status == BatteryManager.BATTERY_STATUS_CHARGING) {
+            return true;
+        }
+        if (status != BatteryManager.BATTERY_STATUS_FULL) {
+            return false;
+        }
+        return plugged == BatteryManager.BATTERY_PLUGGED_AC
+                || plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS;
     }
 }
