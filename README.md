@@ -137,7 +137,9 @@ is the raw one:
 
 While that reader is running the SDK's copies of the same axes are ignored, and
 everything the reports do not carry (the flight-mode switch, the C buttons, the
-remote's log) still comes from the SDK and Android.
+remote's log) still comes from the SDK and Android — except on the RC Plus, whose
+row reads all of that from DJI's protocol stream and never touches the SDK (see
+*RcModel.packetOnly* below).
 
 The reader is restarted by the app itself when it stops. That is what keeps the
 sticks alive when **DJI Fly is started**: while `dji.go.v5` runs in the
@@ -176,16 +178,31 @@ Those classes are not public API, and on a remote whose firmware keeps them on t
 boot class path an app targeting SDK 33 sees **every one of their members filtered
 out** of reflection: `ProtocolManager` comes back with no members at all, and
 `Pack` with nothing but its `Parcelable` overrides. DJI's own apps are not
-affected - the reference implementation targets SDK 28 - and the exemption they
-use (`VMRuntime.setHiddenApiExemptions`) cannot even be reached at 33, so the
-classes are read from a **copy of the dex they live in**: the dex containing them
-is taken out of `/system/framework/framework.jar` into the app's cache and loaded
-through a `DexClassLoader` whose parent refuses this one package, and classes
-loaded that way belong to the app's domain, where nothing is filtered. The
-firmware's own copy stays the fallback. When the subscription fails, what the
-library actually looks like is written to `EdgeTX/protocol-api.txt` - SDK level,
-target SDK, the exemption's result, the class list of the copy, and every member
-of the classes involved.
+affected - the reference implementation targets SDK 28 - so the same exemption it
+uses is tried first, and the way it reaches it matters: a direct
+`VMRuntime.class.getDeclaredMethod("setHiddenApiExemptions", …)` is itself the
+kind of lookup the restriction covers and is refused, so the `Method` is built
+with `Class.getDeclaredMethod("getDeclaredMethod", …)` reached the same way
+(`Class.forName`) and then invoked through it - exactly the shape in the reference
+reader's `onCreate`, with the same `Lcom/dji/protocol/` string. When that works,
+DJI's classes are used straight from the boot class path and no copy is needed.
+
+For a firmware that refuses the exemption, the classes are read from a **copy of
+the dex they live in**, loaded through a `DexClassLoader` whose parent refuses
+this one package: classes loaded that way belong to the app's domain, where
+nothing is filtered. The dex is searched for in every jar of the framework
+directories - the framework's own first, then anything named `dji`/`protocol` -
+and, when no jar carries it at all (Android 8-11 keep a boot jar's dex in the
+`vdex` beside its odex), out of that vdex: its header gives the size of the dex
+section and each dex in it carries its own length, so the slice is written to the
+app's cache and loaded as an ordinary dex. Whichever route is used is logged
+(`DJI's classes are used straight from the boot class path`, `the protocol dex
+comes from …`, `took a dex out of …`), together with how many members the manager
+class exposes - zero there is the difference between a filtered class and a
+firmware without the library at all. When the subscription fails anyway, what the
+library looks like is written to `EdgeTX/protocol-api.txt` - SDK level, target
+SDK, the exemption's result, the class list of the copy, and every member of the
+classes involved.
 
 The packet's full deflection is 1024 either way, and the native side takes the SDK's
 660 (see `kDjiStickRange`), so the axes are scaled on the way in - unscaled they
@@ -210,11 +227,13 @@ dials: the left dial comes from DJI's protocol stream - the SDK does not move it
 ```
 
 The packet's button field is a reader of its own for **every button the other
-readers can miss**, which is what the RC Plus's takeoff / ARM button needed —
-neither its SDK key nor the remote's own log ever answers there — and what
-C1/C2/C3 on that remote needed as well, since the log drops a press now and
-then. Bit 10 of the field is the ARM button, and the rest is laid out like this
-(measured from DJI's own parser):
+readers can miss**, and on the RC Plus it is the reader for all of them: that
+remote's row sets `packetOnly`, so no SDK is registered and no log is read there
+(see `RcModel.packetOnly`). The reference app for the remote works the same way —
+a pack rule for `cmd(6, 174)` and nothing else. Its C1/C2/C3 have no SDK key at
+all, its takeoff / ARM button answers neither the SDK key nor its log, and its log
+line is written at the release and needs `READ_LOGS`. Bit 10 of the field is the
+ARM button, and the rest is laid out like this (measured from DJI's own parser):
 | bit | control | bit | control |
 |-----|---------|-----|---------|
 | 4 | pause | 11-15 | 5-way centre/right/left/down/up |
@@ -229,11 +248,13 @@ Bits 16-17 carry a three-position code as well. It is decoded the way the refere
 reader decodes it (`RC Plus Control 1.15`, `com.rcplus.keyprobe`, whose native part
 hands the field back untouched: `2 -> one end, 0 -> the middle, 1 -> the other end`),
 and code 3, which is not a position of a three-position switch, is dropped. The RC
-Plus uses this code for SB to match the reference app's fast start-up path. The SDK
-takes over permanently as soon as it reports a real end position, so packet and SDK
-values cannot alternate later if the stream blinks; the packet reader also backs off
-if its code changes too frequently to represent a physical switch. The RC Plus 2 stays
-on the SDK because its packet field was observed cycling while the lever was still.
+Plus uses this code for SB, and because it registers no SDK the packet is the reader
+for good there — exactly the reference app's behaviour. The packet reader still backs
+off if its code changes too frequently to represent a physical switch (SB then keeps
+the position it is at). On a remote that has the SDK as well, the SDK takes over
+permanently as soon as it reports a real end position, so packet and SDK values
+cannot alternate later if the stream blinks. The RC Plus 2 stays on the SDK because
+its packet field was observed cycling while the lever was still.
 
 What start-up did need is the middle problem: the SDK and packet field can open with
 the *middle* before they have seen the lever, and the firmware comes up with a
@@ -270,11 +291,11 @@ dji: ARM bit in dji.go.v5 returned after 180 ms - release, not another press
 ```
 
 The ARM edge is tracked independently for each process, including its initial
-baseline and active-low timing. On the RC Plus, the selected process and its
-known DJI Fly/agriculture counterpart are bound at start-up; this lets the ARM
-bit through even when the preferred process carries axes but no button field.
-Every reader can report the press, while `RcButtons` merges copies of the same
-physical press so the switch moves once:
+baseline and active-low timing — and a press that both processes report is
+counted once (a 500 ms window marks the other process's copy), because two
+toggles of `SA` for one press look exactly like a button that does nothing. Every
+reader can report the press, while `RcButtons` merges copies of the same physical
+press so the switch moves once:
 
 ```
 dji: takeoff pressed (seen by the protocol stream (dji.go.v5))
@@ -289,15 +310,18 @@ toggles — which is what "C1/C2/C3 sometimes do nothing" was. The rule is per
 button on purpose: a blanket "the stream is alive, so everything comes from it"
 also took the log away from a button whose bit this firmware never sets, and the
 ARM button is exactly the one that cannot afford it — the log is its only other
-reader. The log comes back by itself a second after the packets stop:
+reader. The log comes back by itself a second after the packets stop (on the RC
+Plus it is not read at all, see above):
 
 ```
 dji: the remote's own log stands aside for DJI's protocol stream
 ```
 
-Not taken from the packet: the 5-way (the raw reports carry it at 400 Hz with the
-SDK behind them, and a press-only copy of a direction would step the rotary
-twice), and focus / FN, which have no EdgeTX switch here.
+Not taken from the packet while the raw reports are alive: the 5-way (they carry
+it at 400 Hz, and a press-only copy of a direction would step the rotary twice).
+On the RC Plus, which has no SDK reader left, bits 11..15 take the 5-way over the
+moment those reports stop — the raw reader's press is already delivered while it
+runs, so the bits are only tracked there. Focus / FN have no EdgeTX switch here.
 
 Which of the four process names is bound is the reference reader's decision, condition
 for condition: industry when that app ships with the firmware, then agriculture-X,
@@ -308,23 +332,41 @@ manager for `FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP`, because one remote can carr
 DJI Fly and the agriculture app side by side and a sideloaded copy must not weigh
 the same as the firmware's own.
 
-If the chosen name still has not produced a packet after 6 s, the other three are
-bound as well; the button field keeps its own winner, and the chosen process takes
-it over as soon as it speaks, so a fallback that answered first cannot keep the
-other protocol buttons away from it. The RC Plus ARM bit is the exception: it is
-tracked per process and is not blocked by that field winner.
-
-The general button field itself is judged by whether it *moves*: every process
-sends the value its stream opens with, and a process whose field carries nothing
-sends that value and never another. An RC Plus can answer on the agriculture
-process with the sticks but an empty button field, so its DJI Fly/agriculture
-counterpart is already bound for the ARM bit; the general field still uses its
-own winner until the named process shows one of its own:
+On a remote read from the packet alone (`RcModel.packetOnly`: the RC Plus and
+anything this port has not been measured on) the same rule picks the process, and
+its **counterpart** of the same family is bound beside it — DJI Fly's process and
+the agriculture one. That is a measurement, not a guess: on an RC Plus the process
+the rule picks can deliver all six axes with an **empty button field**, while the
+other name carries the buttons and the three-position code. `RcProtocolInputs`
+keeps the field that actually moves, so SA (the ARM bit) and SB (the switch code)
+work whichever of the two carries them, on an untouched system and on one with
+DJI Fly flashed in. A name that has still produced nothing, or a field that has
+never changed, makes the other two names get bound as well — one 10 s watchdog
+later — and the log says which of those happened:
 
 ```
-rc protocol: preinstalled dji.go.v5=true, agras=true, agrasx=false, industry=false; listening in com.dji.agras
-rc protocol: RC Plus SA ARM-bit listener also enabled in dji.go.v5
+rc protocol: RC Plus reads the packet in dji.go.v5 and com.dji.agras (axes and the button field can answer in different processes)
+rc protocol: the button field is alive (7 change(s))
+rc protocol: bit 10 (takeoff / ARM -> SA) has never been set - the takeoff button is not in that bit on this firmware, and the field log above names the bit it does use
+rc protocol: the three-position code (bits 16..17 -> SB) has never shown an end - SB has no reader in this stream
 ```
+
+Every change of that field is also printed (the first forty of a session), which is
+what answers "SA does nothing" from one press: the whole field, the bits that came
+and went, and the code:
+
+```
+dji: protocol field 0x4410 +0x400 -0x0 (switch code 1)
+```
+
+The remotes that also have the SDK treat the chosen name as a guess in a second
+way: if it has not produced a packet after 6 s, the other three are bound as well;
+the button field keeps its own winner, and the chosen process takes it over as soon
+as it speaks, so a fallback that answered first cannot keep the other protocol
+buttons away from it. The ARM bit is tracked per process there and is not blocked
+by that field winner. The field itself is judged by whether it *moves*: every
+process sends the value its stream opens with, and a process whose field carries
+nothing sends that value and never another.
 
 The first time each bit of the field is seen set it is named once in the log, so a
 "this button does nothing" report can say which bit the button actually uses even
@@ -369,17 +411,20 @@ row the SDK buttons use, and how its data behaves) and in
 | RC Plus | `rm700`, `rm700_enterprise` | SC / SD / SE | SF / SG / SH | — | 5-way trim modifier (return-home) | `SWITCH_TWO` |
 | RC Pro 2 | `rc520` | SD / SC / SF | SG / SH / SI | — | switch SA | `SWITCH_TWO` |
 
-Anything else keeps the RC Plus 2's row and says so in the log. The rows for
+Anything else gets the RC Plus's row and says so in the log. The rows for
 the RC Pro, the RC Plus 2 and the RC Plus were settled by pressing every button
 on the remote; the RC Pro 2 row is its family's layout. The RC Plus shares the
-RC Plus 2's switches but **not** its readers: its C1/C2/C3 never arrive from the
-SDK, only from the remote's own log, so
-`adb shell pm grant com.edgetx.droidui android.permission.READ_LOGS` is what
-makes those three custom buttons work there (the app logs it when the grant is
-missing). Its flight-mode switch and pause button answer from the SDK a moment late,
-as they always have — SB follows the protocol stream on the RC Plus and the SDK on
-the other remotes (see the three-position notes above). Only the buttons are shared otherwise:
-the RC Plus runs Android 10, so the grant its SD card needs is its own (see below).
+RC Plus 2's switches but **not** its readers: it takes every control from DJI's
+protocol stream, the way its reference app does, and neither the SDK nor the
+remote's own log is used there at all (`RcModel.packetOnly`). That is what makes
+its C1/C2/C3 (which the SDK never publishes), its pause and flight-mode buttons
+(which the SDK answers late) and its takeoff button work without the
+`READ_LOGS` grant the log path needs — SB follows the packet's three-position
+code on that remote and the SDK on the others (see the three-position notes
+above). An unrecognised remote is handled exactly the same way, because those
+readers need neither an SDK key nor a permission. Only the buttons are shared
+otherwise: the RC Plus runs Android 10, so the grant its SD card needs is its own
+(see below).
 
 The six side buttons L1/L2/L3/R1/R2/R3 are not in the DJI SDK at all — the
 only supported way to read them is Android key events
@@ -451,14 +496,16 @@ could look dead.
 
 The takeoff button — the one with the red/green LED — is `SA` on the Plus family.
 On the RC Plus 2 the SDK publishes it as `KeyRCAuthLedButtonDown` (one ~200 ms
-pulse per press). The RC Plus has not been seen to answer that key, so the same
-switch is read four ways there: the listener, the SDK's cached value (polled
-with the sticks, one key per 200 ms), the action the SDK's button event names
-(`KeyRcButtonEventPro` → `RcButtonAction.ONEKEYTAKEOFFLANDING`, which is the one
-path that needs no `READ_LOGS`) and a name in the remote's own log that
-reads like takeoff (`TAKEOFF`, `TAKEOFF_LANDING`, `ONEKEYTAKEOFF`, `AUTHLED`…) —
-that log is already the reader for its C1/C2/C3. The name that matched is logged
-the first time, so one run says which one it was:
+pulse per press). The RC Plus reads it from the packet's ARM bit instead (bit 10
+of the button field, see above), because its SDK never publishes that key at all;
+a name in its log that reads like takeoff (`TAKEOFF`, `TAKEOFF_LANDING`,
+`ONEKEYTAKEOFF`, `AUTHLED`…) is no longer needed there. On a remote whose packet
+does not carry it, the same switch is still read four ways: the SDK listener, the
+SDK's cached value (polled with the sticks, one key per 200 ms), the action the
+SDK's button event names (`KeyRcButtonEventPro` →
+`RcButtonAction.ONEKEYTAKEOFFLANDING`, which is the one path that needs no
+`READ_LOGS`) and that takeoff-shaped name in the remote's own log. The name that
+matched is logged the first time, so one run says which one it was:
 
 ```
 dji: the remote's own log calls the takeoff button 'AUTH_LED'
@@ -606,6 +653,8 @@ What keeps flowing after the UI is gone, and what does not:
 | Source | After the activity is gone |
 |--------|----------------------------|
 | DJI SDK (sticks, dials, 5-way, switches — the RC Plus 2's sticks) | **keeps flowing**: the callbacks come from Java inside this process |
+| DJI's protocol stream (every control on the RC Plus, and the sticks elsewhere when the raw reports are not) | **keeps flowing**: its listener runs in a bound service process |
+| The joystick's raw USB reports | **keeps flowing**: read from a thread of this process |
 | Android input events (a gamepad, or any controller whose events Android dispatches) | **stops**: only a focused window receives them, and a service has no window |
 | Touch / the UI itself | stops until the app is opened again |
 
@@ -630,9 +679,10 @@ system app - and every grant it makes is stored by Android and survives a reboot
 
 It grants `ACCESS_FINE_LOCATION` (the remote's own GPS, `RcGps`),
 `WRITE_EXTERNAL_STORAGE` (the card on Android 10) or the `MANAGE_EXTERNAL_STORAGE`
-app-op (Android 11+), and `READ_LOGS` (the remote's own button log, `RcDpadLog`)
-where the build lets shell hand it out. It then verifies each one and prints the
-state, so a grant that the remote refuses is visible rather than silent.
+app-op (Android 11+), and `READ_LOGS` (the remote's own button log, `RcDpadLog` -
+not used on the RC Plus, which reads no log) where the build lets shell hand it
+out. It then verifies each one and prints the state, so a grant that the remote
+refuses is visible rather than silent.
 
 **The USB device permission is the one thing that cannot be pre-granted.** Android
 hands a USB device grant out only through a dialog, or to a system app, and the

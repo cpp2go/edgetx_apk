@@ -927,13 +927,15 @@ bool g_exitTapSeen = false;         // the previous click ended within the windo
 std::chrono::steady_clock::time_point g_exitTapAt;
 
 // Clicks counted for the trim mode, and when the last one arrived - see handle_exit_click.
-// Guarded by its own mutex: the count is made on the input thread and read on the link thread,
-// which is where the burst is handed to the trim counter (settle_exit_clicks).
+// Guarded by its own mutex: the count is made on the input thread.
 std::mutex g_exitClickMutex;
 int g_exitClickCount = 0;
 
-// One press of the trim-mode button, defined with the trim mode further down.
+// One press of the trim-mode button, and a whole count of them, defined with the trim mode
+// further down. A count is applied as each click arrives, so the mode is already armed when
+// the finger reaches the 5-way.
 void requestTrimModePress();
+void applyTrimPressCount(int count);
 
 // The remote this build runs on, from the same property and the same list DjiMsdkBridge's
 // RcModel reads (rc_model.h), so the two sides cannot disagree.
@@ -952,8 +954,10 @@ bool is_rc_pro() {
 // note above), and because a long press on the main view is its own gesture (ViewMain::
 // onLongPress) rather than something a double click should be doing by accident.
 //
-// The count is not the trim counter's yet: nothing is forwarded from here, see
-// settle_exit_clicks for why.
+// The count is applied as each click arrives (see applyTrimPressCount): two clicks arm the
+// left stick and a third one - inside the double click window - moves it to the right one,
+// so the 5-way trims on its very next press. The window is measured from press to press, and
+// it is the only thing the timing has to satisfy: nothing is held back until the burst ends.
 //
 // Only the RC Pro takes this path. The RC Plus and the RC Pro 2 keep the Plus family's
 // double-click-to-long-press instead (handle_exit_click below): their return button has not
@@ -974,9 +978,11 @@ bool handle_exit_click_rc_pro(bool down) {
         if (count > 1) {
             LOGI("joystick: RTN click %d -> trim mode", count);
             g_exitDownSwallowed = true;   // counted, but the UI does not see it
+            applyTrimPressCount(count);
             return true;
         }
         g_exitDownSwallowed = false;
+        applyTrimPressCount(1);           // one click puts the 5-way back to normal
         report_key_hold(kKeyExit, true);
         set_key(kKeyExit, true);
         return true;
@@ -990,26 +996,6 @@ bool handle_exit_click_rc_pro(bool down) {
     report_key_hold(kKeyExit, false);
     set_key(kKeyExit, false);
     return true;
-}
-
-// Hands the clicks of a finished burst to the trim counter, from the link thread.
-//
-// Two back presses 400-800 ms apart are an ordinary thing to do in a menu, and the trim
-// counter counts presses up to 800 ms apart - so forwarding each click as it arrives would
-// leave the trim mode armed after them, with the 5-way silently trimming a stick for the next
-// three seconds instead of turning the encoder. The gesture on this remote is a burst within
-// the double click window, so only a finished burst is forwarded, in one go, which is also
-// what makes "two clicks = left stick, three = right stick" mean exactly that.
-void settle_exit_clicks(std::chrono::steady_clock::time_point now) {
-    int clicks = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_exitClickMutex);
-        if (g_exitClickCount > 0 && now - g_exitTapAt >= kDoubleClickWindow) {
-            clicks = g_exitClickCount;
-            g_exitClickCount = 0;
-        }
-    }
-    for (int i = 0; i < clicks; i++) requestTrimModePress();
 }
 
 // Returns true when the click was dealt with here, which for the return key is always.
@@ -1286,10 +1272,24 @@ void requestRotary(int32_t steps) {
 // per press - the same step a physical trim switch makes. The centre press keeps
 // sending ENTER, so a trim mode never locks the user out of the UI.
 //
+// A count is applied the moment it is reached, not after a quiet window: the second
+// press arms the left stick and a third one, still inside the window, moves the mode
+// to the right stick. The 5-way is therefore already trimming on the first press after
+// the clicks, which is what makes the gesture usable; waiting for the burst to end left
+// those first presses turning the encoder or paging instead.
+//
 // A step has to be a pulse rather than a single call: EdgeTX samples the trim
 // switches from its own timer, so a switch that goes down and up inside one tick()
 // is never seen - the same reason the synthetic keys are held in tick().
-constexpr auto kTrimPressWindow = std::chrono::milliseconds(800);
+//
+// How far apart two presses may be and still count as one gesture. Generous on
+// purpose: this button is only the trim modifier on every remote that takes this
+// path (the RC Plus 2's H key and the RC Plus's return-home key), so there is no
+// menu key behind it to protect, and a deliberate triple click is easily 600-900 ms
+// from its first press to its last. A 5-way step ends the gesture (see
+// handleTrimDirection), so the window never delays turning the mode off once the
+// mode has been used.
+constexpr auto kTrimPressWindow = std::chrono::milliseconds(1200);
 constexpr auto kTrimPulseLength = std::chrono::milliseconds(60);
 // A trim mode is for a quick correction, not a mode to get stuck in: leave it after
 // this long without a 5-way press.
@@ -1311,6 +1311,37 @@ const char* trim_mode_name(int mode) {
     }
 }
 
+// The mode a count of presses asks for, or kTrimModeKeep when the count cannot be
+// one: four or more presses are ignored rather than cancelling, so a fumbled extra
+// click does not undo the mode the two or three before it asked for.
+constexpr int kTrimModeKeep = -1;
+
+int trim_mode_for_press_count(int count) {
+    switch (count) {
+        case 1: return 0;
+        case 2: return 1;
+        case 3: return 2;
+        default: return kTrimModeKeep;
+    }
+}
+
+// Applies a count of presses to the mode. Caller holds g_trimMutex.
+void applyTrimPressCountLocked(int count, std::chrono::steady_clock::time_point now) {
+    const int mode = trim_mode_for_press_count(count);
+    if (mode == kTrimModeKeep) return;
+    if (mode != g_trimMode) {
+        g_trimMode = mode;
+        LOGI("joystick: 5-way trim mode -> %s", trim_mode_name(mode));
+    }
+    if (mode != 0) g_trimLastActivity = now;
+}
+
+// The same, for a click counted on the input thread (the RC Pro's return button).
+void applyTrimPressCount(int count) {
+    std::lock_guard<std::mutex> lock(g_trimMutex);
+    applyTrimPressCountLocked(count, std::chrono::steady_clock::now());
+}
+
 // One press of the go-home button.
 void requestTrimModePress() {
     std::lock_guard<std::mutex> lock(g_trimMutex);
@@ -1321,31 +1352,43 @@ void requestTrimModePress() {
     g_trimPressCount++;
     g_trimLastPress = now;
     LOGI("joystick: go-home press %d", g_trimPressCount);
+    applyTrimPressCountLocked(g_trimPressCount, now);
 }
 
 // A 5-way direction while a trim mode is active. Returns true when it was consumed,
 // which is what stops it from turning the encoder or paging instead.
 bool handleTrimDirection(int id) {
-    std::lock_guard<std::mutex> lock(g_trimMutex);
-    if (g_trimMode == 0) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_trimMutex);
+        if (g_trimMode == 0) return false;
 
-    // The trim bits are numbered in the board's ADC order, which is
-    // LH, LV, RV, RH (radio/src/boards/hw_defs/tx16smk3.json) - so on the right stick
-    // the vertical axis comes before the horizontal one, not after.
-    static constexpr uint8_t kAxis[2][2] = {
-        // horizontal, vertical
-        {0, 1},  // left stick
-        {3, 2},  // right stick
-    };
+        // The trim bits are numbered in the board's ADC order, which is
+        // LH, LV, RV, RH (radio/src/boards/hw_defs/tx16smk3.json) - so on the right stick
+        // the vertical axis comes before the horizontal one, not after.
+        static constexpr uint8_t kAxis[2][2] = {
+            // horizontal, vertical
+            {0, 1},  // left stick
+            {3, 2},  // right stick
+        };
 
-    const bool vertical = (id == 1 || id == 2);   // 1 = up, 2 = down
-    const bool positive = (id == 1 || id == 4);   // 4 = right
-    const int axis = kAxis[g_trimMode - 1][vertical ? 1 : 0];
-    const uint8_t bit = static_cast<uint8_t>(axis * 2 + (positive ? 1 : 0));
-    g_trimQueued.push_back(bit);
-    g_trimLastActivity = std::chrono::steady_clock::now();
-    LOGI("joystick: trim %s axis %d %s", trim_mode_name(g_trimMode), axis,
-         positive ? "+" : "-");
+        const bool vertical = (id == 1 || id == 2);   // 1 = up, 2 = down
+        const bool positive = (id == 1 || id == 4);   // 4 = right
+        const int axis = kAxis[g_trimMode - 1][vertical ? 1 : 0];
+        const uint8_t bit = static_cast<uint8_t>(axis * 2 + (positive ? 1 : 0));
+        g_trimQueued.push_back(bit);
+        g_trimLastActivity = std::chrono::steady_clock::now();
+        LOGI("joystick: trim %s axis %d %s", trim_mode_name(g_trimMode), axis,
+             positive ? "+" : "-");
+
+        // The gesture that armed the mode is over once it has been used: a later press of
+        // the modifier starts a new count, so one press turns the mode off even when it
+        // comes before the burst window would have closed.
+        g_trimPressCount = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_exitClickMutex);
+        g_exitClickCount = 0;
+    }
     return true;
 }
 
@@ -1525,28 +1568,16 @@ void tick() {
         if (queued) simu::setSwitch(static_cast<uint8_t>(index), state);
     }
 
-    // The return button's clicks become trim counter presses here, once the burst is over.
-    if (is_rc_pro()) settle_exit_clicks(std::chrono::steady_clock::now());
-
-    // Trim mode: settle on the mode once the go-home presses stop, then hold every
-    // queued trim step long enough for the firmware's own polling to see it.
+    // Trim mode: the mode itself is applied as each go-home press arrives (see
+    // requestTrimModePress / applyTrimPressCount); all that is left here is closing the
+    // burst once no press has come for a whole window, and holding every queued trim step
+    // long enough for the firmware's own polling to see it.
     {
         std::lock_guard<std::mutex> lock(g_trimMutex);
         const auto now = std::chrono::steady_clock::now();
 
         if (g_trimPressCount > 0 && now - g_trimLastPress > kTrimPressWindow) {
-            int mode = 0;
-            switch (g_trimPressCount) {
-                case 2: mode = 1; break;
-                case 3: mode = 2; break;
-                default: break;   // one press cancels; four or more are ignored
-            }
             g_trimPressCount = 0;
-            if (mode != g_trimMode) {
-                g_trimMode = mode;
-                g_trimLastActivity = now;
-                LOGI("joystick: 5-way trim mode -> %s", trim_mode_name(mode));
-            }
         }
 
         // Not used for a while: the mode is meant for a quick correction, so put the

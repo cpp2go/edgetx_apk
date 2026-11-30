@@ -206,11 +206,26 @@ public class RcProtocolService extends Service {
     private void subscribe() {
         try {
             // Two ways to see members of DJI's classes: ask for the exemption DJI's own apps
-            // get, or use a copy of their dex, which is never filtered. Both are tried.
+            // get, or use a copy of their dex, which is never filtered. The exemption is tried
+            // first and, when it really unfilters the classes, it is what is used - that is
+            // exactly what the reference reader does, and it needs no file of the firmware to
+            // be found first. The copy stays as the route for a firmware that refuses it.
             mExempt = exemptHiddenApis();
-            openDjiClasses();
+            if (mExempt.startsWith("ok") && membersVisible("com.dji.protocol.ProtocolManager")) {
+                mSource = "the boot class path (the exemption worked)";
+                Log.i(TAG, "rc protocol: DJI's classes are used straight from the boot class path");
+            } else {
+                openDjiClasses();
+            }
 
             final Class<?> managerClass = djiClass("com.dji.protocol.ProtocolManager");
+            // Unfiltered lookups are what everything below depends on: a class whose members are
+            // all filtered out answers none of the calls this subscription is built from, and
+            // saying so here is what a log needs to tell that case from a firmware without the
+            // library at all.
+            Log.i(TAG, "rc protocol: " + managerClass.getSimpleName() + " exposes "
+                    + managerClass.getDeclaredMethods().length + " method(s) and "
+                    + managerClass.getDeclaredFields().length + " field(s) in " + mProcess);
             final Class<?> filterClass = djiClass("com.dji.protocol.PackFilter");
             final Class<?> ruleClass = djiClass("com.dji.protocol.PackRule");
             final Class<?> builderClass = djiClass("com.dji.protocol.PackRule$Builder");
@@ -580,23 +595,58 @@ public class RcProtocolService extends Service {
      * Hidden API is hidden even when the class is on the boot classpath, and this is what DJI's
      * own apps rely on.
      *
-     * <p>It only works for a remote whose firmware does not enforce the restrictions on this
-     * app's target SDK - the reference implementation targets 28, this one targets 33, and on
-     * 33 the exemption cannot even be reached (its own lookup is refused). Both routes are
-     * tried; {@link #openDjiClasses()} is the one that does not depend on the firmware.
+     * <p>The exemption has to be reached through <em>reflection's own reflection</em>: a direct
+     * {@code VMRuntime.class.getDeclaredMethod("setHiddenApiExemptions", ...)} is itself the kind
+     * of lookup the restriction covers, so it is refused - which is why the obvious version of
+     * this method never worked here, while the reference reader
+     * ({@code com.rcplus.keyprobe}, its {@code onCreate}) builds the {@link Method} it needs with
+     * {@code Class.getDeclaredMethod("getDeclaredMethod", ...)} and {@code Class.forName} looked up
+     * the same way, then invokes it. The kernel of that is the two lookups below, and the
+     * exemption string is the same one: {@code Lcom/dji/protocol/} - the whole package.
+     *
+     * <p>{@link #openDjiClasses()} stays as the second route, for a firmware that refuses this
+     * one; with the exemption in place the classes can be used straight from the boot class path
+     * and no copy is needed.
      *
      * @return what happened, for the API dump
      */
     private static String exemptHiddenApis() {
+        final String narrow = tryExempt("Lcom/dji/protocol/");
+        if ("ok".equals(narrow)) {
+            return narrow;
+        }
+        // The wider string is what the hidden-API bypass libraries use: it exempts the whole
+        // runtime, which for this one short-lived listener process costs nothing.
+        final String wider = tryExempt("L");
+        if ("ok".equals(wider)) {
+            Log.i(TAG, "rc protocol: the package-scoped exemption was refused, the wider one"
+                    + " worked");
+            return "ok (whole runtime)";
+        }
+        return narrow + "; " + wider;
+    }
+
+    /** One attempt at {@code VMRuntime.setHiddenApiExemptions}, reached through reflection. */
+    private static String tryExempt(String prefix) {
         try {
-            final Class<?> runtime = Class.forName("dalvik.system.VMRuntime");
-            final Object instance = runtime.getDeclaredMethod("getRuntime").invoke(null);
-            final Method exempt = runtime.getDeclaredMethod("setHiddenApiExemptions",
-                    String[].class);
-            exempt.invoke(instance, (Object) new String[] {"Lcom/dji/protocol/"});
+            final Method forName = Class.class.getDeclaredMethod("forName", String.class);
+            final Method getDeclaredMethod = Class.class.getDeclaredMethod("getDeclaredMethod",
+                    String.class, Class[].class);
+
+            final Class<?> runtime = (Class<?>) forName.invoke(null, "dalvik.system.VMRuntime");
+            if (runtime == null) {
+                return "failed - VMRuntime is not there";
+            }
+            final Object getRuntime = getDeclaredMethod.invoke(runtime, "getRuntime",
+                    new Class<?>[0]);
+            final Object instance = ((Method) getRuntime).invoke(null);
+            final Method exempt = (Method) getDeclaredMethod.invoke(runtime,
+                    "setHiddenApiExemptions", new Class<?>[] {String[].class});
+            exempt.invoke(instance, (Object) new String[] {prefix});
+            Log.i(TAG, "rc protocol: DJI's hidden API exempted for this process (" + prefix + ')');
             return "ok";
         } catch (Throwable t) {
-            Log.w(TAG, "rc protocol: could not exempt DJI's hidden API - " + describe(t));
+            Log.w(TAG, "rc protocol: could not exempt '" + prefix + "' - " + describe(t));
             return "failed - " + describe(t);
         }
     }
@@ -614,7 +664,9 @@ public class RcProtocolService extends Service {
      */
     private void openDjiClasses() {
         final java.util.List<File> dexes = new java.util.ArrayList<>();
+        String from = null;
         for (File jar : protocolJars()) {
+            final java.util.List<File> found = new java.util.ArrayList<>();
             java.util.zip.ZipFile zip = null;
             try {
                 zip = new java.util.zip.ZipFile(jar);
@@ -626,12 +678,12 @@ public class RcProtocolService extends Service {
                     if (!name.startsWith("classes") || !name.endsWith(".dex")) {
                         continue;
                     }
-                    if (!holds(zip, entry, PROTOCOL_PACKAGE)) {
+                    if (!holds(zip, entry, PROTOCOL_CLASS)) {
                         continue;
                     }
                     final File dex = copyDex(zip, entry, jar.getName() + '.' + name);
                     if (dex != null) {
-                        dexes.add(dex);
+                        found.add(dex);
                     }
                 }
             } catch (Throwable t) {
@@ -645,12 +697,26 @@ public class RcProtocolService extends Service {
                     }
                 }
             }
+            if (!found.isEmpty()) {
+                // One jar holds the library; there is no point reading the rest of them.
+                dexes.addAll(found);
+                from = jar.toString();
+                break;
+            }
+        }
+        if (dexes.isEmpty()) {
+            // Nothing in any jar carries the package: on Android 8-11 a boot jar's dex can live
+            // in the vdex beside its odex instead, which is what a firmware that patched the
+            // boot class path does.
+            dexes.addAll(dexesFromVdexs());
+            from = mSourceFrom;
         }
         if (dexes.isEmpty()) {
             mSource = "the framework's own classes (no copy)";
             return;
         }
         mCopied.addAll(dexes);
+        Log.i(TAG, "rc protocol: the protocol dex comes from " + from);
 
         final StringBuilder path = new StringBuilder();
         for (File dex : dexes) {
@@ -674,16 +740,220 @@ public class RcProtocolService extends Service {
     /** The package the copied classes are read for. */
     private static final String PROTOCOL_PACKAGE = "Lcom/dji/protocol/";
 
-    /** The jars that can hold the protocol library: the framework, and anything DJI named. */
+    /** Where the copy came from when it was not a jar, for the log and the API dump. */
+    private String mSourceFrom;
+
+    /**
+     * The dex of a boot jar that is not in the jar at all, but in the vdex beside its odex.
+     *
+     * <p>Android 8-11 write a boot jar's verified dex into
+     * {@code <framework>/oat/<abi>/<jar>.vdex} and may leave the jar with nothing the copy scan
+     * can use - which is exactly what one firmware showed (the whole package listed with every
+     * member filtered out, and no dex holding it in {@code framework.jar}). The vdex header
+     * gives the size of its dex section, and each dex in that section carries its own length, so
+     * the slices can be taken out and loaded as ordinary dex files.
+     */
+    private java.util.List<File> dexesFromVdexs() {
+        final java.util.List<File> dexes = new java.util.ArrayList<>();
+        for (String dir : FRAMEWORK_DIRS) {
+            for (String abi : new String[] {"arm64", "arm"}) {
+                final File[] listed = new File(dir + "/oat/" + abi).listFiles();
+                if (listed == null) {
+                    continue;
+                }
+                for (File file : listed) {
+                    if (!file.isFile()
+                            || !file.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".vdex")) {
+                        continue;
+                    }
+                    final File dex = dexFromVdex(file);
+                    if (dex != null) {
+                        dexes.add(dex);
+                        mSourceFrom = file.toString();
+                    }
+                }
+                if (!dexes.isEmpty()) {
+                    return dexes;
+                }
+            }
+        }
+        return dexes;
+    }
+
+    /** The dex inside one vdex that holds the protocol package, or null. */
+    private File dexFromVdex(File vdex) {
+        java.io.RandomAccessFile in = null;
+        try {
+            in = new java.io.RandomAccessFile(vdex, "r");
+            final byte[] header = new byte[VDEX_HEADER_SIZE];
+            in.readFully(header);
+            if (header[0] != 'v' || header[1] != 'd' || header[2] != 'e' || header[3] != 'x') {
+                return null;   // a jar that happens to be called .vdex, or a newer format
+            }
+            final int dexCount = le32(header, 12);
+            final int dexSize = le32(header, 16);
+            if (dexCount <= 0 || dexSize <= 0 || dexSize > 512 * 1024 * 1024) {
+                return null;   // no dex section here: the jar's own dex is the one in use
+            }
+            in.seek(VDEX_HEADER_SIZE);
+            final byte[] section = new byte[dexSize];
+            in.readFully(section);
+            for (int at = 0; at + 36 <= section.length; ) {
+                if (section[at] != 'd' || section[at + 1] != 'e' || section[at + 2] != 'x') {
+                    break;
+                }
+                final int length = le32(section, at + 32);   // the dex header's own file_size
+                if (length <= 0 || at + length > section.length) {
+                    break;
+                }
+                if (holds(section, at, length, PROTOCOL_CLASS)) {
+                    return writeDex(section, at, length, vdex.getName());
+                }
+                at += length;   // the dex files sit end to end and are already aligned
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "rc protocol: cannot read " + vdex + " - " + describe(t));
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                    // nothing left to close
+                }
+            }
+        }
+        return null;
+    }
+
+    /** One vdex header: magic, two version words, then number/size/size/size. */
+    private static final int VDEX_HEADER_SIZE = 28;
+
+    /** A little-endian 32-bit word out of a byte array. */
+    private static int le32(byte[] data, int at) {
+        return (data[at] & 0xFF) | ((data[at + 1] & 0xFF) << 8)
+                | ((data[at + 2] & 0xFF) << 16) | ((data[at + 3] & 0xFF) << 24);
+    }
+
+    /** The same from a file, leaving the position after the word. */
+    private static int readLe32(java.io.RandomAccessFile in) throws java.io.IOException {
+        final byte[] word = new byte[4];
+        in.readFully(word);
+        return le32(word, 0);
+    }
+
+    /** A dex slice out of a vdex section, written into this app's cache. */
+    private File writeDex(byte[] section, int at, int length, String name) {
+        java.io.FileOutputStream out = null;
+        try {
+            final File dex = new File(getCacheDir(), name + '.' + at + ".dex");
+            if (dex.isFile() && dex.length() == length) {
+                return dex;   // the same copy from an earlier run
+            }
+            out = new java.io.FileOutputStream(dex);
+            out.write(section, at, length);
+            out.close();
+            out = null;
+            dex.setReadOnly();
+            Log.i(TAG, "rc protocol: took a dex out of " + name + " (" + length + " bytes)");
+            return dex;
+        } catch (Throwable t) {
+            Log.w(TAG, "rc protocol: cannot write the dex out of " + name + " - " + describe(t));
+            return null;
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Throwable ignored) {
+                    // nothing left to close
+                }
+            }
+        }
+    }
+
+    /** Whether a byte range of a dex holds a type descriptor - plain ASCII, so bytes will do. */
+    private static boolean holds(byte[] data, int from, int length, String text) {
+        final byte[] needle = text.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        final int last = from + length - needle.length;
+        outer:
+        for (int i = from; i <= last; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (data[i + j] != needle[j]) {
+                    continue outer;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Whether a class exposes any member at all - i.e. whether the exemption really worked. */
+    private static boolean membersVisible(String name) {
+        try {
+            final Class<?> type = Class.forName(name);
+            return type.getDeclaredMethods().length > 0 || type.getDeclaredFields().length > 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** The one class that has to be in the dex - the older dumps found nothing with a prefix. */
+    private static final String PROTOCOL_CLASS = "Lcom/dji/protocol/ProtocolManager;";
+
+    /** The directories a boot class path jar can be in - vendor ones included, DJI varies. */
+    private static final String[] FRAMEWORK_DIRS = {
+            "/system/framework", "/system_ext/framework", "/product/framework",
+            "/vendor/framework", "/system/vendor/framework", "/odm/framework",
+    };
+
+    /**
+     * The jars that can hold the protocol library.
+     *
+     * <p>Not only the ones whose name says so. On one firmware nothing in
+     * {@code /system/framework/framework.jar} carries the package at all while the classes still
+     * load from the boot class path (measured: the API dump listed the whole package with every
+     * member filtered out and no copy behind it), so the extra boot jars the platform adds are
+     * not always called anything obvious. The framework's own jar is read first because that is
+     * the common case, then the DJI-named ones, then every other jar in the same directories -
+     * the scan stops at the first jar that really holds the class, so the last group costs
+     * nothing where the first two answer.
+     */
     private static java.util.List<File> protocolJars() {
+        final java.util.List<File> named = new java.util.ArrayList<>();
+        for (String dir : FRAMEWORK_DIRS) {
+            final File[] listed = new File(dir).listFiles();
+            if (listed == null) {
+                continue;
+            }
+            for (File file : listed) {
+                if (!file.isFile()) {
+                    continue;
+                }
+                final String name = file.getName().toLowerCase(java.util.Locale.ROOT);
+                if (!name.endsWith(".jar")) {
+                    continue;
+                }
+                if (name.contains("dji") || name.contains("protocol")) {
+                    if (!named.contains(file)) {
+                        named.add(file);
+                    }
+                }
+            }
+        }
+
         final java.util.List<File> jars = new java.util.ArrayList<>();
         jars.add(new File("/system/framework/framework.jar"));
-        final File[] listed = new File("/system/framework").listFiles();
-        if (listed != null) {
+        jars.addAll(named);
+        for (String dir : FRAMEWORK_DIRS) {
+            final File[] listed = new File(dir).listFiles();
+            if (listed == null) {
+                continue;
+            }
             for (File file : listed) {
+                if (!file.isFile()) {
+                    continue;
+                }
                 final String name = file.getName().toLowerCase(java.util.Locale.ROOT);
-                if (name.endsWith(".jar") && (name.contains("dji") || name.contains("protocol"))
-                        && !jars.contains(file)) {
+                if (name.endsWith(".jar") && !jars.contains(file)) {
                     jars.add(file);
                 }
             }

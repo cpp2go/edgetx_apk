@@ -259,6 +259,15 @@ public final class DjiMsdkBridge {
         Log.i(TAG, "dji: EdgeTX haptics go to the remote's own motor: "
                 + (sVibrator != null && sVibrator.hasVibrator() ? "yes" : "no motor here"));
 
+        // The RC Plus is read the way its reference app reads it (see RcModel.packetOnly): the
+        // control packet carries every button, the 5-way and the flight-mode code, and neither
+        // the SDK nor the remote's log is touched. What is left of this class there is the
+        // native side both other readers push through.
+        if (REMOTE.packetOnly) {
+            listenProtocolOnly();
+            return;
+        }
+
         if (SDKManager.getInstance().isRegistered()) {
             listen();
             return;
@@ -293,6 +302,45 @@ public final class DjiMsdkBridge {
 
             @Override public void onDatabaseDownloadProgress(long current, long total) { }
         });
+    }
+
+    /**
+     * The RC Plus's start-up, without the SDK.
+     *
+     * <p>Its controls come from DJI's protocol stream ({@link RcProtocolInputs}) and, while it is
+     * alive, from the joystick's raw reports - see {@link RcModel#packetOnly}. So nothing here
+     * registers with the SDK, subscribes to a key or reads the remote's log; the packet's button
+     * bits, 5-way and flight-mode code are handed to the same places the SDK's callbacks used to
+     * reach (see dispatchProtocolBits and noteProtocolFiveWay).
+     *
+     * <p>Two things the SDK's registration used to do as a side effect still have to happen: the
+     * positions of the latching switches are pushed back, so a model that reads them sees what
+     * they were left at, and the haptic poller is started - the firmware's own haptic counter is
+     * read from Java on every remote, SDK or not.
+     */
+    private static void listenProtocolOnly() {
+        Log.i(TAG, "dji: remote " + REMOTE.label + " (" + Build.DEVICE + " / " + Build.MODEL
+                + "): " + REMOTE.describe());
+
+        // SA, SC and SD are latched on this side only (see kPersistedSwitches in joystick.cpp),
+        // and SF/SG/SH are pushed here for the same reason the SDK's registration pushed them:
+        // the buttons toggle them, so the value a restart starts from is the last one.
+        final int[] latched = {SW_SA, SLOT_VIDEO, SLOT_PAUSE, SLOT_C1, SLOT_C2, SLOT_C3};
+        for (int index : latched) {
+            if (index >= 0) {
+                dispatchToggle(index, sToggleHigh[index]);
+            }
+        }
+        try {
+            nativeOnDjiSwitch(SLOT_PHOTO, sShutterPosition);
+        } catch (Throwable t) {
+            Log.w(TAG, "dji: could not restore the photo switch", t);
+        }
+
+        startHapticPolling();
+        Log.i(TAG, "dji: no SDK and no log on this remote - every button, the 5-way and SB come"
+                + " from DJI's protocol stream, and the raw reports keep the axes when they are"
+                + " alive");
     }
 
     private static void listen() {
@@ -999,6 +1047,37 @@ public final class DjiMsdkBridge {
     }
 
     /**
+     * How close two reports of the go-home button may be and still be one physical press.
+     *
+     * <p>On a remote that registers with the SDK, this button is read twice: the SDK's
+     * {@code KeyGoHomeButtonDown} and DJI's protocol stream both carry it, a few milliseconds
+     * apart. The trim gesture counts the presses, so a copy that got through turned two clicks
+     * into four - and four or more is the one count the trim mode ignores - which is what made
+     * the double/triple click work only when one of the two readers happened to be silent.
+     * {@link RcButtons} merges the other buttons over the same 120 ms for the same reason.
+     */
+    private static final long GO_HOME_MERGE_MS = 120;
+
+    /** When the last go-home press was counted, 0 while none has been. */
+    private static long sGoHomePressAt;
+
+    /**
+     * One press of the go-home / H button, however many readers saw it.
+     *
+     * @return true when this is the press that counts, false for another reader's copy of it.
+     */
+    private static boolean goHomePress() {
+        final long now = SystemClock.uptimeMillis();
+        synchronized (DjiMsdkBridge.class) {
+            if (sGoHomePressAt != 0 && now - sGoHomePressAt < GO_HOME_MERGE_MS) {
+                return false;
+            }
+            sGoHomePressAt = now;
+            return true;
+        }
+    }
+
+    /**
      * The go-home button, which is two different things depending on the remote.
      *
      * <p>On the RC Plus 2 it is the H button, which is not a switch of its own: pressing it one,
@@ -1015,6 +1094,9 @@ public final class DjiMsdkBridge {
      * return button really is in the joystick's raw reports (see RcRawJoystick), so holding it
      * gives EdgeTX a genuine long press rather than the 8 ms tap the RC Plus 2's input stack
      * flattens it to.
+     *
+     * <p>Where it is the trim modifier, the SDK and DJI's protocol stream both report its
+     * presses; {@link #goHomePress()} is what keeps one physical click from being counted twice.
      */
     private static void listenGoHome() {
         try {
@@ -1045,7 +1127,9 @@ public final class DjiMsdkBridge {
                                     buttonEdge(SW_SA, "landing", RcButtons.SOURCE_SDK, true);
                                     return;
                                 }
-                                nativeOnDjiGoHome();
+                                if (goHomePress()) {
+                                    nativeOnDjiGoHome();
+                                }
                                 return;
                             }
 
@@ -1736,6 +1820,10 @@ public final class DjiMsdkBridge {
             } catch (Throwable t) {
                 Log.w(TAG, "dji: could not buzz the remote", t);
             }
+        }
+
+        if (REMOTE.packetOnly) {
+            return;   // no SDK is registered on this remote, so there is no key to ask
         }
 
         try {
@@ -2496,9 +2584,10 @@ public final class DjiMsdkBridge {
     // is what keeps a remote whose own keys work behaving exactly as it did, while a button that
     // would otherwise be dead still lands.
     //
-    // Not taken from this packet: the 5-way (the raw reports carry it at 400 Hz and the SDK
-    // behind them, and a press-only copy of a direction would step the rotary twice), and
-    // focus / FN, which have no EdgeTX switch here.
+    // Not taken from this packet everywhere: the 5-way (the raw reports carry it at 400 Hz, and
+    // a press-only copy of a direction would step the rotary twice - on the RC Plus, which has
+    // no SDK reader left, the packet's bits are used exactly while those reports are not
+    // arriving, see noteProtocolFiveWay), and focus / FN, which have no EdgeTX switch here.
 
     /**
      * The three-position switch, in bits 16..17 of the same field.
@@ -2544,6 +2633,22 @@ public final class DjiMsdkBridge {
      */
     private static final long PROTO_ARM_LATCH_MS = 2000;
 
+    /**
+     * How far apart two processes' copies of one ARM press may be.
+     *
+     * <p>Two DJI process names are bound on the remotes read from the packet alone (see
+     * RcProtocolInputs), and both of them report the same button field: the same press is then
+     * seen twice, and two toggles of SA for one press look exactly like a button that does
+     * nothing. One press is at least 100 ms long and its copies are two packets apart, so
+     * anything inside this window that comes from the <em>other</em> process is that same press.
+     */
+    private static final long ARM_CROSS_PROCESS_MS = 500;
+
+    /** When the last ARM press was counted, and which process reported it. */
+    private static long sArmPressAt;
+    private static String sArmPressProcess;
+    private static boolean sArmCopyLogged;
+
     private static final int PROTO_PAUSE = 1 << 4;
     private static final int PROTO_GOHOME = 1 << 5;
     private static final int PROTO_PHOTO = 1 << 6;
@@ -2554,9 +2659,81 @@ public final class DjiMsdkBridge {
     private static final int PROTO_C3 = 1 << 20;
     private static final int PROTO_C4 = 1 << 21;
 
+    /**
+     * The 5-way switch, one bit per direction, in the same field - the reference reader names
+     * them in exactly this order ({@code 五维中}, {@code 五维右}, {@code 五维左}, {@code 五维下},
+     * {@code 五维上}).
+     *
+     * <p>Only the RC Plus uses them: it is the remote with no SDK reader after
+     * {@link RcModel#packetOnly}, and a press is the moment the bit comes on. Where the raw USB
+     * reports are alive they carry the same directions at 400 Hz, so the bits are only tracked
+     * there (see noteProtocolFiveWay).
+     */
+    private static final int PROTO_FIVE_MIDDLE = 1 << 11;
+    private static final int PROTO_FIVE_RIGHT = 1 << 12;
+    private static final int PROTO_FIVE_LEFT = 1 << 13;
+    private static final int PROTO_FIVE_DOWN = 1 << 14;
+    private static final int PROTO_FIVE_UP = 1 << 15;
+
     /** The last button field seen, so a press is an edge and not a level. */
     private static int sProtocolBits;
     private static boolean sProtocolSeen;
+
+    /**
+     * How many times the button field has changed.
+     *
+     * <p>A stream whose field carries nothing sends the value it opens with and never another
+     * one, so this is what tells a live field from an empty one - and it is what
+     * {@link RcProtocolInputs} uses to decide whether the other process's field is worth binding
+     * on a remote with no SDK to ask (see RcModel.packetOnly).
+     */
+    private static volatile int sProtocolFieldMoves;
+
+    /** That count, for {@link RcProtocolInputs}. */
+    static int protocolFieldMoves() {
+        return sProtocolFieldMoves;
+    }
+
+    /** Whether bit 10 of the field has ever been seen set - the takeoff / ARM button. */
+    private static volatile boolean sArmBitSeen;
+
+    /** That, for {@link RcProtocolInputs}: a field that never sets bit 10 has no ARM press. */
+    static boolean armBitSeen() {
+        return sArmBitSeen;
+    }
+
+    /** How many field changes have been written to the log - see {@link #logProtocolField}. */
+    private static int sFieldLogCount;
+
+    /**
+     * Every change of the button field, for the remotes that have nothing else to read it from.
+     *
+     * <p>On those (RcModel.packetOnly) this log line is the only way to answer "SA does nothing":
+     * it prints the whole field, the bits that came and went, and the three-position code, so one
+     * press of the button says whether the remote put it in a bit this app maps, in one it does
+     * not, or in no bit at all. Bounded to the first forty changes, which is many presses and
+     * still no flood: every later change is silent.
+     */
+    private static void logProtocolField(int bits, int pressed, int released) {
+        if (!REMOTE.packetOnly) {
+            return;
+        }
+        synchronized (DjiMsdkBridge.class) {
+            if (sFieldLogCount > 40) {
+                return;
+            }
+            if (++sFieldLogCount > 40) {
+                Log.i(TAG, "dji: the protocol field has changed 40 times - not logging it any more");
+                return;
+            }
+        }
+        Log.i(TAG, "dji: protocol field 0x" + Integer.toHexString(bits)
+                + " +0x" + Integer.toHexString(pressed) + " -0x" + Integer.toHexString(released)
+                + " (switch code " + ((bits >>> PROTO_SWITCH_SHIFT) & PROTO_SWITCH_MASK) + ')');
+    }
+
+    /** When the go-home bit came on, so its release can be timed - see dispatchProtocolBits. */
+    private static long sGoHomeAt;
 
     /** ARM-bit edge state is kept per DJI process; button fields need not share an owner. */
     private static final java.util.Map<String, ProtocolArmState> sProtocolArmStates =
@@ -2578,6 +2755,9 @@ public final class DjiMsdkBridge {
 
         final long now = SystemClock.uptimeMillis();
         final boolean set = (bits & PROTO_ARM) != 0;
+        if (set) {
+            sArmBitSeen = true;
+        }
         boolean countPress = false;
         boolean activeLowRelease = false;
         long interval = 0;
@@ -2624,11 +2804,39 @@ public final class DjiMsdkBridge {
             Log.i(TAG, "dji: ARM bit in " + process + " returned after " + interval
                     + " ms - release, not another press");
         } else if (countPress) {
+            if (crossProcessCopy(process)) {
+                return;
+            }
             if (!set) {
                 Log.i(TAG, "dji: ARM bit in " + process + " went out after " + interval
                         + " ms - latched level press");
             }
             takeoffPressed(source, "protocol stream (" + process + ')');
+        }
+    }
+
+    /**
+     * Whether this press is the other process's copy of one that has just been counted.
+     *
+     * <p>Both process names send the same field (see ARM_CROSS_PROCESS_MS), and one press counted
+     * twice would toggle SA twice - which is a button that looks dead. The caller records the
+     * press when this returns false.
+     */
+    private static boolean crossProcessCopy(String process) {
+        final long now = SystemClock.uptimeMillis();
+        synchronized (DjiMsdkBridge.class) {
+            if (sArmPressAt != 0 && now - sArmPressAt < ARM_CROSS_PROCESS_MS
+                    && process != null && !process.equals(sArmPressProcess)) {
+                if (!sArmCopyLogged) {
+                    sArmCopyLogged = true;
+                    Log.i(TAG, "dji: both DJI processes reported the same ARM press - counted"
+                            + " once (the second was in " + process + ')');
+                }
+                return true;
+            }
+            sArmPressAt = now;
+            sArmPressProcess = process;
+            return false;
         }
     }
 
@@ -2640,6 +2848,9 @@ public final class DjiMsdkBridge {
      * rather than a press, so it is applied on the first packet as well.
      */
     static void onProtocolBits(int bits) {
+        if ((bits & PROTO_ARM) != 0) {
+            sArmBitSeen = true;
+        }
         if (!sProtocolSeen) {
             // The first packet is the state the remote is in, not a press.
             sProtocolSeen = true;
@@ -2647,20 +2858,55 @@ public final class DjiMsdkBridge {
             Log.i(TAG, "dji: the protocol field opens at 0x" + Integer.toHexString(bits)
                     + " (switch code " + ((bits >>> PROTO_SWITCH_SHIFT) & PROTO_SWITCH_MASK) + ')');
             noteProtocolFlightMode(bits);
+            noteProtocolFiveWay(bits);
             return;
         }
         final int pressed = bits & ~sProtocolBits;
         final int released = sProtocolBits & ~bits;
         sProtocolBits = bits;
         if ((pressed | released) == 0) {
+            // The levels are unchanged, but the raw reader may have stopped owning the inputs in
+            // the meantime - then the state the remote is in has to be taken as the baseline.
+            noteProtocolFiveWay(bits);
             return;
         }
+        sProtocolFieldMoves++;
+        logProtocolField(bits, pressed, released);
         try {
             noteProtocolFlightMode(bits);
+            noteProtocolFiveWay(bits);
             announceProtocolBits(pressed);
             dispatchProtocolBits(pressed, released);
         } catch (Throwable t) {
             Log.w(TAG, "dji: a protocol button could not be delivered", t);
+        }
+    }
+
+    /**
+     * The 5-way from bits 11..15 of the button field.
+     *
+     * <p>On the RC Plus this is the reader the 5-way has once the SDK is gone, and the bits are
+     * a level: a direction steps the rotary on the edge into it, exactly as
+     * {@link #dispatchFiveDimension} does for the SDK's copy (the two share
+     * {@link #sFiveDimPrev}). While the raw USB reports own the inputs they have already
+     * delivered that press at 400 Hz, so the levels are only tracked here - a press copied from
+     * this packet as well would step the rotary twice. If the raw reader stops, the bits in the
+     * next packet are taken as the state the remote is in, not as a press.
+     */
+    private static void noteProtocolFiveWay(int bits) {
+        if (!REMOTE.packetOnly) {
+            return;
+        }
+        final boolean raw = RcRawJoystick.ownsInputs();
+        final int[] masks = {PROTO_FIVE_UP, PROTO_FIVE_DOWN, PROTO_FIVE_LEFT,
+                PROTO_FIVE_RIGHT, PROTO_FIVE_MIDDLE};
+        final int[] ids = {BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PRESS};
+        for (int slot = 0; slot < ids.length; slot++) {
+            final boolean on = (bits & masks[slot]) != 0;
+            if (on && !raw && !sFiveDimPrev[slot]) {
+                dispatch(ids[slot]);
+            }
+            sFiveDimPrev[slot] = on;
         }
     }
 
@@ -2672,6 +2918,11 @@ public final class DjiMsdkBridge {
      * {@link #noteProtocolFlightMode} - the middle is only trusted after that.
      */
     private static volatile boolean sPacketCodeEndSeen;
+
+    /** Whether the three-position code has ever shown an end - for {@link RcProtocolInputs}. */
+    static boolean switchCodeAnswered() {
+        return sPacketCodeEndSeen;
+    }
 
     /**
      * Whether *any* reader has reported one of the switch's ends since the app started.
@@ -2703,10 +2954,12 @@ public final class DjiMsdkBridge {
     /**
      * SB from the packet's own three-position code.
      *
-     * <p>Enabled only on the RC Plus to match the reference app's fast path. It gets SB onto the
-     * right position during start-up, then the SDK takes over permanently on its first real end.
-     * The RC Plus 2 remains on the SDK because its packet code was observed changing while the
-     * lever was still. The SDK also takes over if the RC Plus packet field is too restless.
+     * <p>Enabled only on the RC Plus to match the reference app's fast path. On the remotes that
+     * have the SDK it gets SB onto the right position during start-up, and the SDK then takes
+     * over permanently on its first real end. The RC Plus registers no SDK at all (see
+     * {@link RcModel#packetOnly}), so there the code is the reader for good and nothing can take
+     * it away. The RC Plus 2 remains on the SDK because its packet code was observed changing
+     * while the lever was still.
      *
      * <p>It applies the position the moment the code changes (the reference reader's behaviour),
      * takes the middle only once the field has shown one of the ends (the field opens empty, and
@@ -2759,7 +3012,8 @@ public final class DjiMsdkBridge {
         sPacketSwitchUnusable = true;
         Log.i(TAG, "dji: the packet's flight-mode code changed " + sPacketCodeChanges
                 + " times in " + PROTO_SB_CHANGE_WINDOW_MS + " ms - that is not this switch, "
-                + "SB stays on the SDK");
+                + (REMOTE.packetOnly ? "SB keeps the position it is at"
+                                     : "SB stays on the SDK"));
         return true;
     }
 
@@ -2859,7 +3113,7 @@ public final class DjiMsdkBridge {
             case 9: return "FN (not mapped)";
             case 10: return "takeoff / ARM -> SA";
             case 11: case 12: case 13: case 14: case 15:
-                return "5-way (not taken from here)";
+                return "5-way (the packet's reader once the raw reports are not arriving)";
             case 16: case 17: return "three-position switch code -> SB";
             case 18: return "C1 -> SF";
             case 19: return "C2 -> SG";
@@ -2899,10 +3153,30 @@ public final class DjiMsdkBridge {
             if (REMOTE.goHomeLands) {
                 // The landing switch, driven the way the remote's own log drives it.
                 protocolPress(SW_SA, "landing");
-            } else {
-                // The H key: the press is counted exactly as the SDK's own callback counts it.
+            } else if (goHomePress()) {
+                // The H key: counted exactly as the SDK's own callback counts it, and merged
+                // with that callback's copy of the same press (see goHomePress).
                 Log.i(TAG, "dji: go-home from DJI's protocol stream");
+                sGoHomeAt = SystemClock.uptimeMillis();
                 nativeOnDjiGoHome();
+            }
+        }
+        if ((released & PROTO_GOHOME) != 0 && !REMOTE.goHomeLands && sGoHomeAt != 0) {
+            // The hold this button answers to is a long press of the return key, and the packet
+            // carries its release as well - so the duration the SDK's callback used to measure
+            // comes from the bits here. Only where the packet is the reader for this button
+            // (RcModel.packetOnly): everywhere else the SDK's own callback already counts it.
+            final long held = SystemClock.uptimeMillis() - sGoHomeAt;
+            sGoHomeAt = 0;
+            if (REMOTE.packetOnly) {
+                Log.i(TAG, "dji: go-home released after " + held + " ms");
+                if (held >= HOLD_FOR_EXIT_MS) {
+                    try {
+                        nativeOnDjiGoHomeHeld();
+                    } catch (Throwable t) {
+                        Log.w(TAG, "dji: could not send the long press", t);
+                    }
+                }
             }
         }
 
