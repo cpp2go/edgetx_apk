@@ -47,7 +47,7 @@ void firmwareMain(const char* sdPath, const char* settingsPath) {
     // wizard stays off: it just needs to be seen once and the settings file this port
     // ships already carries a valid calibration.
     simuSetSplashStartup();
-    simuStart(false);  // returns once the firmware's own tasks are running
+    simuStart(false, 0);  // returns once the firmware's own tasks are running
     LOGI("firmware: simuStart returned");
 
     g_started = false;
@@ -131,7 +131,10 @@ void touchDown(int16_t x, int16_t y) { simuTouchDown(x, y); }
 
 void touchUp() { simuTouchUp(); }
 
-void touchCancel() { simuTouchCancel(); }
+void touchCancel() {
+    if (simuTouchCancel != nullptr) simuTouchCancel();
+    else simuTouchUp();
+}
 
 void pushAnalog(uint8_t idx, uint16_t value) { edgetxAndroidSetAnalog(idx, value); }
 

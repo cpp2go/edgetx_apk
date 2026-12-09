@@ -24,7 +24,9 @@ void simuCreateDefaults();
 // firmware, so they would be dead ends.
 void simuSetSplashStartup();
 
-void simuStart(bool tests);
+// The second argument is the UTC offset in seconds. Default arguments are not
+// part of the library's ABI, so both parameters have to be passed.
+void simuStart(bool tests, int32_t utcOffset);
 void simuStop();
 bool simuIsRunning();
 bool simuLcdChanged();
@@ -35,7 +37,9 @@ uint32_t simuLcdGetDepth();
 void simuLcdFlushed();
 void simuTouchDown(int16_t x, int16_t y);
 void simuTouchUp();
-void simuTouchCancel();
+// Added after the staged simulator library. Weak so an older .so still links;
+// touchCancel() falls back to simuTouchUp() when this is missing.
+void simuTouchCancel() __attribute__((weak));
 
 // Key injection. `key` is an index into EdgeTX's EnumKeys
 // (radio/src/hal/key_driver.h): 0 MENU, 1 EXIT, 2 ENTER, 3 PAGEUP, 4 PAGEDN,
