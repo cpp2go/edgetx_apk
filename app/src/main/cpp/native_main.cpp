@@ -57,6 +57,10 @@ struct android_app* g_app = nullptr;
 
 // Set by the activity thread while a window is up, cleared when it goes away.
 std::atomic<ANativeWindow*> g_window{nullptr};
+// APP_CMD_PAUSE: do not lock the surface. A lock on a window the system is tearing
+// down (screen off, memory reclaim) blocks this thread, and this thread is also the
+// one that drains input and unblocks LVGL — so the UI stays black until force-stop.
+std::atomic<bool> g_activityPaused{false};
 bool g_ignoreBottomGesture = false;
 
 // Guards the activity's side of the link: the window, the frame buffers and the
@@ -823,7 +827,13 @@ void blit() {
     if (window == nullptr || g_frame.empty()) return;
 
     ANativeWindow_Buffer buffer;
-    if (ANativeWindow_lock(window, &buffer, nullptr) != 0) return;
+    if (ANativeWindow_lock(window, &buffer, nullptr) != 0) {
+        // A failed lock with the pointer left set retries the same dead surface forever
+        // and never takes the "window is gone, attach again" path.
+        LOGW("window: lock failed, dropping the surface so it can be attached again");
+        g_window.compare_exchange_strong(window, nullptr);
+        return;
+    }
 
     const uint16_t* src = g_frame.data();
     for (int32_t y = 0; y < buffer.height; ++y) {
@@ -1120,6 +1130,14 @@ void on_app_cmd(struct android_app* app, int32_t cmd) {
             // the module fed on purpose.
             window_detach();
             break;
+        case APP_CMD_PAUSE:
+            g_activityPaused.store(true);
+            break;
+        case APP_CMD_RESUME:
+            g_activityPaused.store(false);
+            // The firmware may have painted while we refused to lock the surface.
+            simu::requestFullRefresh();
+            break;
         default:
             break;
     }
@@ -1287,7 +1305,9 @@ extern "C" void android_main(struct android_app* app) {
                 const bool fresh =
                     simu::takeFrame(reinterpret_cast<uint8_t*>(g_frame.data()),
                                     static_cast<uint32_t>(g_frame.size() * sizeof(uint16_t)));
-                if (fresh && g_window.load() != nullptr) blit();
+                // takeFrame() always runs: it is what releases LVGL's flush. Skipping
+                // only the lock keeps the firmware moving while the activity is paused.
+                if (fresh && !g_activityPaused.load() && g_window.load() != nullptr) blit();
             }
         }
 

@@ -12,6 +12,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.WindowManager;
 
 /**
  * The launcher activity: Android's {@link NativeActivity}, plus the two things that can only be
@@ -185,6 +186,13 @@ public class EdgeTxActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         EdgeTxApplication.startFromActivity(this);
         super.onCreate(savedInstanceState);
+
+        // The service's SCREEN_BRIGHT wake lock is deprecated and several RC builds ignore it,
+        // so a long idle still blanks the panel. Once that happens the native loop can block
+        // inside ANativeWindow_lock on a dead surface and never take input again: black screen,
+        // force-stop only. This flag is the supported way to keep the panel on while the UI
+        // is the thing in front.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         // The two runtime permissions this app has, and neither one has a settings screen that
         // would do: the storage one Android 10 needs for the simulated card (see the class note),
