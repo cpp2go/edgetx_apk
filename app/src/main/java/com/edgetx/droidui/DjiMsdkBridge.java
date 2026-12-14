@@ -105,13 +105,15 @@ public final class DjiMsdkBridge {
     private DjiMsdkBridge() {}
 
     /**
-     * A 5-way direction (one of the {@code BTN_*} ids above).
+     * A 5-way direction (one of the {@code BTN_*} ids above). {@code down} is the
+     * level, so a trim mode can hold the trim switch the way a real one is held.
      *
      * <p>Up and down turn EdgeTX's rotary encoder by one detent - up is a step
      * left, down a step right. Left and right page back and forward, and press is
-     * Enter. See the switch in joystick.cpp for the whole table.
+     * Enter. A release of those is ignored. See the switch in joystick.cpp for
+     * the whole table.
      */
-    static native void nativeOnDjiButton(int buttonId);
+    static native void nativeOnDjiButton(int buttonId, boolean down);
 
     /**
      * One press of the RC's go-home button. joystick.cpp counts them: one press puts
@@ -2491,17 +2493,17 @@ public final class DjiMsdkBridge {
 
     private static void edge(int slot, Boolean now, int buttonId) {
         final boolean on = now != null && now;
-        if (on && !sFiveDimPrev[slot]) {
-            dispatch(buttonId);
+        if (on != sFiveDimPrev[slot]) {
+            dispatch(buttonId, on);
         }
         sFiveDimPrev[slot] = on;
     }
 
-    private static void dispatch(int buttonId) {
+    private static void dispatch(int buttonId, boolean down) {
         // This runs inside an SDK callback on the main thread: letting anything
         // escape would take the whole app down.
         try {
-            nativeOnDjiButton(buttonId);
+            nativeOnDjiButton(buttonId, down);
         } catch (Throwable t) {
             Log.w(TAG, "dji: native button dispatch failed", t);
         }
@@ -2514,8 +2516,19 @@ public final class DjiMsdkBridge {
      * 5-way's centring rules apply unchanged - and on a remote whose SDK data never arrives
      * they are then the only source for these two controls at all.
      */
-    static void onRawFiveWay(int buttonId) {
-        dispatch(buttonId);
+    static void onRawFiveWay(int buttonId, boolean down) {
+        dispatch(buttonId, down);
+    }
+
+    /**
+     * The raw reader stopped. The four directions are no longer known to be down, so the next
+     * level from the SDK or the protocol — if the key is still held — is a new press rather
+     * than a level this class already counted.
+     */
+    static void noteRawFiveWayDropped() {
+        for (int slot = 0; slot < 4; slot++) {
+            sFiveDimPrev[slot] = false;
+        }
     }
 
     /**
@@ -2886,12 +2899,12 @@ public final class DjiMsdkBridge {
      * The 5-way from bits 11..15 of the button field.
      *
      * <p>On the RC Plus this is the reader the 5-way has once the SDK is gone, and the bits are
-     * a level: a direction steps the rotary on the edge into it, exactly as
-     * {@link #dispatchFiveDimension} does for the SDK's copy (the two share
-     * {@link #sFiveDimPrev}). While the raw USB reports own the inputs they have already
-     * delivered that press at 400 Hz, so the levels are only tracked here - a press copied from
-     * this packet as well would step the rotary twice. If the raw reader stops, the bits in the
-     * next packet are taken as the state the remote is in, not as a press.
+     * a level: both edges are forwarded, exactly as {@link #dispatchFiveDimension} does for the
+     * SDK's copy (the two share {@link #sFiveDimPrev}), so a trim mode can hold the switch down.
+     * While the raw USB reports own the inputs they have already delivered that edge, so the
+     * levels are only tracked here - an edge copied from this packet as well would trim twice.
+     * If the raw reader stops, the bits in the next packet are taken as the state the remote
+     * is in, not as a new edge.
      */
     private static void noteProtocolFiveWay(int bits) {
         if (!REMOTE.packetOnly) {
@@ -2903,8 +2916,8 @@ public final class DjiMsdkBridge {
         final int[] ids = {BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PRESS};
         for (int slot = 0; slot < ids.length; slot++) {
             final boolean on = (bits & masks[slot]) != 0;
-            if (on && !raw && !sFiveDimPrev[slot]) {
-                dispatch(ids[slot]);
+            if (!raw && on != sFiveDimPrev[slot]) {
+                dispatch(ids[slot], on);
             }
             sFiveDimPrev[slot] = on;
         }

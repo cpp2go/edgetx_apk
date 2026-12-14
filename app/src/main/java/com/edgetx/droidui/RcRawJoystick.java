@@ -573,11 +573,39 @@ final class RcRawJoystick {
         }
     }
 
+    /**
+     * The reader is going away. A direction it still reports as down would otherwise stay
+     * held, and a trim mode would keep repeating with nobody left to send the release.
+     * Clearing the bit makes the next report, from this reader or the SDK, a fresh press
+     * if the key is in fact still down.
+     */
+    private static void releaseHeldFiveWay() {
+        if (!sButtonsKnown) {
+            return;
+        }
+        int second = sButtonSecond;
+        for (int bit = 0; bit < 4; bit++) {
+            if ((second & FIVE_WAY_BITS[bit]) == 0) {
+                continue;
+            }
+            try {
+                DjiMsdkBridge.onRawFiveWay(FIVE_WAY_IDS[bit], false);
+            } catch (Throwable t) {
+                Log.w(TAG, "raw joystick: 5-way " + FIVE_WAY_NAMES[bit]
+                        + " could not be released", t);
+            }
+            second &= ~FIVE_WAY_BITS[bit];
+        }
+        sButtonSecond = second;
+        DjiMsdkBridge.noteRawFiveWayDropped();
+    }
+
     /** The reader is done feeding the sticks, whatever the reason: the SDK has them again. */
     private static void releaseOwnership() {
         if (!sOwned) {
             return;
         }
+        releaseHeldFiveWay();
         sOwned = false;
         Log.i(TAG, "raw joystick: the sticks and dials are the SDK's again until the reader"
                 + " returns");
@@ -1013,11 +1041,12 @@ final class RcRawJoystick {
         }
 
         for (int bit = 0; bit < FIVE_WAY_BITS.length; bit++) {
-            // A direction is a level, as it is in the SDK: only the press is passed on, and
-            // only its rising edge.
-            if ((second & FIVE_WAY_BITS[bit]) != 0 && (wasSecond & FIVE_WAY_BITS[bit]) == 0) {
+            // A direction is a level. Both edges go on: a trim mode holds the trim switch
+            // down for as long as the key is held, and lets it up on release.
+            if ((second & FIVE_WAY_BITS[bit]) != (wasSecond & FIVE_WAY_BITS[bit])) {
                 try {
-                    DjiMsdkBridge.onRawFiveWay(FIVE_WAY_IDS[bit]);
+                    DjiMsdkBridge.onRawFiveWay(FIVE_WAY_IDS[bit],
+                            (second & FIVE_WAY_BITS[bit]) != 0);
                 } catch (Throwable t) {
                     Log.w(TAG, "raw joystick: 5-way " + FIVE_WAY_NAMES[bit]
                             + " could not be delivered", t);

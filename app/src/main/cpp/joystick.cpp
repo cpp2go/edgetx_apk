@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -1268,9 +1267,11 @@ void requestRotary(int32_t steps) {
 //     two presses   -> the four directions trim the left stick
 //     three presses -> the four directions trim the right stick
 //
-// Up/down move that stick's vertical trim, left/right its horizontal one, one step
-// per press - the same step a physical trim switch makes. The centre press keeps
-// sending ENTER, so a trim mode never locks the user out of the UI.
+// Up/down move that stick's vertical trim, left/right its horizontal one. A tap is
+// one step. Holding the direction holds the trim switch down, and EdgeTX repeats
+// it on its own (a step at once, then faster the longer it is held) - the same
+// as a physical trim switch. The centre press keeps sending ENTER, so a trim
+// mode never locks the user out of the UI.
 //
 // A count is applied the moment it is reached, not after a quiet window: the second
 // press arms the left stick and a third one, still inside the window, moves the mode
@@ -1278,9 +1279,11 @@ void requestRotary(int32_t steps) {
 // the clicks, which is what makes the gesture usable; waiting for the burst to end left
 // those first presses turning the encoder or paging instead.
 //
-// A step has to be a pulse rather than a single call: EdgeTX samples the trim
-// switches from its own timer, so a switch that goes down and up inside one tick()
-// is never seen - the same reason the synthetic keys are held in tick().
+// A tap still has to stay down briefly: EdgeTX samples the trim switches from its
+// own timer, so a switch that goes down and up inside one tick() is never seen -
+// the same reason the synthetic keys are held in tick(). A hold is not a pulse.
+// The bit stays set until the direction is released, which is what makes the
+// firmware's own repeat run.
 //
 // How far apart two presses may be and still count as one gesture. Generous on
 // purpose: this button is only the trim modifier on every remote that takes this
@@ -1290,6 +1293,8 @@ void requestRotary(int32_t steps) {
 // handleTrimDirection), so the window never delays turning the mode off once the
 // mode has been used.
 constexpr auto kTrimPressWindow = std::chrono::milliseconds(1200);
+// Long enough for one firmware poll to see a tap. A direction that is still held
+// when this elapses stays held; it is not the repeat rate.
 constexpr auto kTrimPulseLength = std::chrono::milliseconds(60);
 // A trim mode is for a quick correction, not a mode to get stuck in: leave it after
 // this long without a 5-way press.
@@ -1300,8 +1305,19 @@ int g_trimMode = 0;   // 0 = off, 1 = left stick, 2 = right stick
 int g_trimPressCount = 0;
 std::chrono::steady_clock::time_point g_trimLastPress;
 std::chrono::steady_clock::time_point g_trimLastActivity;
-std::deque<uint8_t> g_trimQueued;
-std::deque<std::pair<uint8_t, std::chrono::steady_clock::time_point>> g_trimActive;
+// One slot per 5-way direction (ids 1..4). `down` is the level last reported,
+// `latched` remembers a press that tick() has not asserted yet (a tap can be
+// pressed and released inside one 4 ms poll), and `asserted` is the trim bit
+// currently held for readTrims().
+struct TrimDir {
+    bool down = false;
+    bool latched = false;
+    bool asserted = false;
+    uint8_t bit = 0;
+    std::chrono::steady_clock::time_point assertedAt{};
+};
+
+TrimDir g_trimDir[4];
 
 const char* trim_mode_name(int mode) {
     switch (mode) {
@@ -1331,6 +1347,15 @@ void applyTrimPressCountLocked(int count, std::chrono::steady_clock::time_point 
     if (mode == kTrimModeKeep) return;
     if (mode != g_trimMode) {
         g_trimMode = mode;
+        // The bits belong to the stick this mode trims. Drop a hold that was for the
+        // previous one; tick() lets the switch up. assertedAt at the epoch makes a
+        // hold that already lasted past the tap pulse release on the next tick
+        // instead of running out the rest of that pulse on the old stick.
+        for (auto& dir : g_trimDir) {
+            dir.down = false;
+            dir.latched = false;
+            dir.assertedAt = {};
+        }
         LOGI("joystick: 5-way trim mode -> %s", trim_mode_name(mode));
     }
     if (mode != 0) g_trimLastActivity = now;
@@ -1355,12 +1380,13 @@ void requestTrimModePress() {
     applyTrimPressCountLocked(g_trimPressCount, now);
 }
 
-// A 5-way direction while a trim mode is active. Returns true when it was consumed,
-// which is what stops it from turning the encoder or paging instead.
+// A 5-way direction pressed while a trim mode is active. Returns true when it was
+// consumed, which is what stops it from turning the encoder or paging instead.
+// The trim bit itself is applied in tick(), from the level kept here.
 bool handleTrimDirection(int id) {
     {
         std::lock_guard<std::mutex> lock(g_trimMutex);
-        if (g_trimMode == 0) return false;
+        if (g_trimMode == 0 || id < 1 || id > 4) return false;
 
         // The trim bits are numbered in the board's ADC order, which is
         // LH, LV, RV, RH (radio/src/boards/hw_defs/tx16smk3.json) - so on the right stick
@@ -1375,7 +1401,10 @@ bool handleTrimDirection(int id) {
         const bool positive = (id == 1 || id == 4);   // 4 = right
         const int axis = kAxis[g_trimMode - 1][vertical ? 1 : 0];
         const uint8_t bit = static_cast<uint8_t>(axis * 2 + (positive ? 1 : 0));
-        g_trimQueued.push_back(bit);
+        TrimDir& dir = g_trimDir[id - 1];
+        dir.down = true;
+        dir.latched = true;
+        dir.bit = bit;
         g_trimLastActivity = std::chrono::steady_clock::now();
         LOGI("joystick: trim %s axis %d %s", trim_mode_name(g_trimMode), axis,
              positive ? "+" : "-");
@@ -1390,6 +1419,14 @@ bool handleTrimDirection(int id) {
         g_exitClickCount = 0;
     }
     return true;
+}
+
+// The matching release. Does nothing to a direction that was paging or turning the
+// encoder: those are edges, and this only drops the level a trim hold was using.
+void releaseTrimDirection(int id) {
+    if (id < 1 || id > 4) return;
+    std::lock_guard<std::mutex> lock(g_trimMutex);
+    g_trimDir[id - 1].down = false;
 }
 
 // The wheel reports relative steps that fall back to 0 after each detent, so they
@@ -1569,9 +1606,9 @@ void tick() {
     }
 
     // Trim mode: the mode itself is applied as each go-home press arrives (see
-    // requestTrimModePress / applyTrimPressCount); all that is left here is closing the
-    // burst once no press has come for a whole window, and holding every queued trim step
-    // long enough for the firmware's own polling to see it.
+    // requestTrimModePress / applyTrimPressCount). What remains is closing that
+    // burst, leaving the mode when it has sat unused, and holding each trim switch
+    // for as long as its 5-way direction is held so the firmware repeats it.
     {
         std::lock_guard<std::mutex> lock(g_trimMutex);
         const auto now = std::chrono::steady_clock::now();
@@ -1580,24 +1617,45 @@ void tick() {
             g_trimPressCount = 0;
         }
 
-        // Not used for a while: the mode is meant for a quick correction, so put the
-        // 5-way back to its normal job by itself.
-        if (g_trimMode != 0 && now - g_trimLastActivity > kTrimModeIdle) {
+        bool anyDown = false;
+        for (const auto& dir : g_trimDir) {
+            if (dir.down) anyDown = true;
+        }
+        // Holding a direction is using the mode, so the idle clock starts again
+        // only once every direction is up.
+        if (g_trimMode != 0 && anyDown) {
+            g_trimLastActivity = now;
+        } else if (g_trimMode != 0 && now - g_trimLastActivity > kTrimModeIdle) {
             g_trimMode = 0;
             LOGI("joystick: 5-way trim mode -> off (idle)");
         }
 
-        while (!g_trimQueued.empty()) {
-            g_trimActive.emplace_back(g_trimQueued.front(), now + kTrimPulseLength);
-            g_trimQueued.pop_front();
-        }
-        for (auto it = g_trimActive.begin(); it != g_trimActive.end();) {
-            simu::setTrim(it->first, true);
-            if (now >= it->second) {
-                simu::setTrim(it->first, false);
-                it = g_trimActive.erase(it);
-            } else {
-                ++it;
+        if (g_trimMode == 0) {
+            for (auto& dir : g_trimDir) {
+                dir.down = false;
+                dir.latched = false;
+                if (dir.asserted) {
+                    simu::setTrim(dir.bit, false);
+                    dir.asserted = false;
+                }
+            }
+        } else {
+            for (auto& dir : g_trimDir) {
+                if (dir.down || dir.latched) {
+                    if (!dir.asserted) {
+                        dir.asserted = true;
+                        dir.assertedAt = now;
+                    }
+                    dir.latched = false;
+                    simu::setTrim(dir.bit, true);
+                } else if (dir.asserted) {
+                    if (now - dir.assertedAt >= kTrimPulseLength) {
+                        simu::setTrim(dir.bit, false);
+                        dir.asserted = false;
+                    } else {
+                        simu::setTrim(dir.bit, true);
+                    }
+                }
             }
         }
     }
@@ -1805,11 +1863,21 @@ Java_com_edgetx_droidui_RcRawJoystick_nativeOnRawKey(JNIEnv* env, jclass clazz, 
 // events, which the RC firmware does not dispatch to apps, so the SDK is the
 // only documented source for them.
 //
-// Ids come from DjiMsdkBridge.BTN_*; keep the two sides in sync.
+// Ids come from DjiMsdkBridge.BTN_*; keep the two sides in sync. `down` is the
+// level, not just the press: a trim mode holds the trim switch for as long as
+// the direction is held. A release while the 5-way is paging or turning the
+// encoder is ignored.
 extern "C" JNIEXPORT void JNICALL
-Java_com_edgetx_droidui_DjiMsdkBridge_nativeOnDjiButton(JNIEnv* env, jclass clazz, jint id) {
+Java_com_edgetx_droidui_DjiMsdkBridge_nativeOnDjiButton(JNIEnv* env, jclass clazz, jint id,
+                                                        jboolean down) {
     (void)env;
     (void)clazz;
+
+    const bool pressed = down != JNI_FALSE;
+    if (!pressed) {
+        if (id >= 1 && id <= 4) releaseTrimDirection(id);
+        return;
+    }
 
     // While a trim mode is active the four directions trim the selected stick
     // instead of turning the encoder and paging. The centre press is untouched.
